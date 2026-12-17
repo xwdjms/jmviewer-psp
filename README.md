@@ -67,17 +67,6 @@ spatial.tools.dir=<PICO SDK 路径>
 - TensorFlow Lite 走公开 Maven 坐标 `org.tensorflow:tensorflow-lite(-api):2.16.1`，不从本地仓库或私有源拉取。
 - ABI 限定 `arm64-v8a`（VibeLab 云端打包面向 PICO 真机）；工程不含 C/C++ 源码，只有预编译 native 依赖（公开 Maven AAR 内嵌 .so）。
 
-## VibeLab 发布
-
-平台按 GitHub 仓库地址 + 完整 40 位 commit id 拉取源码、云端打包并统一签名，不接受直接上传 APK：
-
-1. 在仓库目录执行 `git rev-parse HEAD` 得到完整 commit id。
-2. 到创作者平台 <https://developer-cn.picoxr.com/vibelab/myapp> 填仓库地址 + commit id。
-3. 本仓库为私有仓库时，需在表单里复制平台的 Deploy Key（标题为 PICO Vibe Lab 的公钥），到 GitHub 仓库 Settings → Deploy keys → Add deploy key 粘贴保存，再回表单确认。
-4. 每次更新提交新 commit 并重新审核。
-
-仓库已按《Android Spatial 与 Unity 应用的提交要求》调整：`local.properties`、keystore / 签名密码、任何 token 均不入库；`gradle.properties` 不含 `org.gradle.java.home`；`gradle/` 目录（含 wrapper 三个文件）完整提交；单一 application module `app`；release 构建产出唯一 APK。
-
 ## 已知限制
 
 - 实时立体的深度模型已确认可用，但**当前立体效果一般，还需要继续优化**（深度边缘、层次分离、面板内视差强度都还有提升空间）。
