@@ -1,0 +1,102 @@
+package com.jmviewer
+
+import android.app.Application
+import coil.Coil
+import coil.ImageLoader
+import com.jmviewer.data.LibraryStore
+import com.jmviewer.data.Prefs
+import com.jmviewer.net.JmClient
+import com.jmviewer.net.JmConstants
+import com.jmviewer.net.buildImageLoader
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
+import com.pico.spatial.ui.foundation.dsl.launch as spatialLaunch
+
+class JMApp : Application() {
+
+    lateinit var prefs: Prefs
+        private set
+
+    lateinit var library: LibraryStore
+        private set
+
+    lateinit var client: JmClient
+        private set
+
+    lateinit var imageLoader: ImageLoader
+        private set
+
+    /** 应用级作用域：不随任何页面销毁，用于预热 / 后台同步 */
+    val appScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    override fun onCreate() {
+        super.onCreate()
+        instance = this
+        prefs = Prefs(this)
+        library = LibraryStore(this)
+        client = JmClient(object : JmClient.HostSettings {
+            override fun apiHost(): String? = prefs.apiHost
+            override fun imageHost(): String? = prefs.imageHost
+            override fun appVersion(): String =
+                prefs.appVersion.ifBlank { JmConstants.DEFAULT_APP_VERSION }
+
+            override fun cookie(): String = prefs.cookie
+            override fun username(): String = prefs.username
+            override fun password(): String = prefs.password
+            override fun onLoginCookie(cookie: String, username: String) {
+                prefs.cookie = cookie
+                if (username.isNotBlank()) prefs.username = username
+            }
+
+            override fun cachedFavoriteIds(): Set<String> = prefs.favoriteIds
+
+            override fun onFavoriteIds(ids: Set<String>) {
+                prefs.favoriteIds = ids
+            }
+
+            override var favoriteIdsSynced: Boolean
+                get() = prefs.favoriteIdsSynced
+                set(v) {
+                    prefs.favoriteIdsSynced = v
+                }
+
+            override var favoriteIdsSyncedAt: Long
+                get() = prefs.favoriteIdsSyncedAt
+                set(v) {
+                    prefs.favoriteIdsSyncedAt = v
+                }
+
+            override fun onAppVersionFromServer(version: String) {
+                prefs.appVersion = version
+            }
+
+            override fun onApiHostFallback(host: String) {
+                if (prefs.apiHost.isNullOrBlank()) prefs.apiHost = host
+            }
+        })
+        imageLoader = buildImageLoader(this)
+        // 必须注册为单例，SubcomposeAsyncImage 才会用上自定义 Fetcher
+        Coil.setImageLoader(imageLoader)
+
+        // 冷启动预热收藏集合：详情页红心初值只读缓存，缓存空就等于全灭。
+        // 但也不能每次启动都全量翻一遍收藏夹（收藏多的账号几十个请求），
+        // 所以只在「从没同步过」或「上次同步超过 10 分钟」时才拉。
+        val hasLogin = prefs.cookie.isNotBlank() || prefs.username.isNotBlank()
+        val stale = System.currentTimeMillis() - prefs.favoriteIdsSyncedAt > 10 * 60 * 1000L
+        if (hasLogin && (!prefs.favoriteIdsSynced || stale)) {
+            appScope.launch {
+                runCatching { client.ensureLogin() }
+                runCatching { client.favoriteIdsOrNull(force = true) }
+            }
+        }
+        // 启动 PICO Spatial 窗口容器（Home + Reader）
+        spatialLaunch(::mainApp)
+    }
+
+    companion object {
+        lateinit var instance: JMApp
+            private set
+    }
+}
