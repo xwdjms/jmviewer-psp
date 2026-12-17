@@ -1,18 +1,9 @@
-import java.util.Properties
-
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.android)
     alias(libs.plugins.kotlin.serialization)
     alias(libs.plugins.compose.compiler)
 }
-
-// release 签名：读取项目根目录的 keystore.properties（不存在时 release 退回调试签名，保证构建不中断）。
-val keystorePropsFile = rootProject.file("keystore.properties")
-val keystoreProps = Properties().apply {
-    if (keystorePropsFile.exists()) keystorePropsFile.inputStream().use { load(it) }
-}
-val releaseKeystore = keystoreProps.getProperty("storeFile")?.let { rootProject.file(it) }
 
 android {
     namespace = "com.jmviewer"
@@ -26,25 +17,15 @@ android {
         versionName = "2.1.12"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
-        ndk { abiFilters.addAll(listOf("arm64-v8a", "x86_64")) }
+        // VibeLab 云端打包面向 PICO 真机（arm64）；x86_64 仅为本地模拟器调试遗留，提交时不打包。
+        ndk { abiFilters.addAll(listOf("arm64-v8a")) }
     }
 
-    signingConfigs {
-        if (releaseKeystore != null && releaseKeystore.exists()) {
-            create("release") {
-                storeFile = releaseKeystore
-                storePassword = keystoreProps.getProperty("storePassword")
-                keyAlias = keystoreProps.getProperty("keyAlias")
-                keyPassword = keystoreProps.getProperty("keyPassword")
-            }
-        }
-    }
-
+    // VibeLab 由创作者平台统一签名：仓库内不配置 release 签名，也不引用任何 keystore。
     buildTypes {
         release {
             isMinifyEnabled = false
             isShrinkResources = false
-            signingConfig = signingConfigs.findByName("release") ?: signingConfigs.getByName("debug")
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
@@ -86,8 +67,9 @@ dependencies {
     implementation(libs.kotlinx.serialization.json)
     implementation(libs.kotlinx.coroutines.android)
     implementation(libs.coil.compose)
-    implementation(files("libs/tensorflow-lite-api-2.16.1.aar"))
-    implementation(files("libs/tensorflow-lite-2.16.1.aar"))
+    // TensorFlow Lite 从公开 Maven Central 拉取，仓库内不含本地 AAR / 私有源。
+    implementation("org.tensorflow:tensorflow-lite:2.16.1")
+    implementation("org.tensorflow:tensorflow-lite-api:2.16.1")
     testImplementation(libs.junit)
     androidTestImplementation(libs.androidx.junit)
     androidTestImplementation(libs.androidx.espresso.core)
