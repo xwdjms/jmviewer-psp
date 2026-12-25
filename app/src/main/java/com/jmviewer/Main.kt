@@ -2,7 +2,9 @@ package com.jmviewer
 
 import androidx.compose.ui.unit.dp
 import com.jmviewer.content.ReaderWindow
+import com.jmviewer.content.SplatWindow
 import com.jmviewer.platform.ReaderActivity
+import com.jmviewer.platform.SplatActivity
 import com.jmviewer.ui.HomeWindow
 import com.pico.spatial.ui.foundation.dsl.DefaultWindowContainer
 import com.pico.spatial.ui.foundation.dsl.Form
@@ -14,6 +16,7 @@ import com.pico.spatial.ui.platform.resize.ContainerResizeType
 
 const val READER_WINDOW = "Reader"
 const val HOME_WINDOW = "Home"
+const val SPLAT_WINDOW = "Splat"
 
 /**
  * PICO Spatial 空间应用入口。
@@ -34,5 +37,17 @@ fun mainApp(scope: SpatialAppScope) = with(scope) {
         enableMaterialBackground = false,
     ) {
         ReaderWindow()
+    }
+    // 3DGS 专用独立窗口：每个实例有自己的 PLY，与阅读页不在同一个 SpatialView 中。
+    WindowContainer(
+        id = SPLAT_WINDOW,
+        form = Form.Planar,
+        targetActivity = SplatActivity::class.java,
+        resizeType = ContainerResizeType.ContentSize,
+        defaultResizeRestriction = ContainerResizeRestriction.UniformResizable,
+        defaultSize = WindowContainerSize(width = 880.dp, height = 860.dp),
+        enableMaterialBackground = true,
+    ) {
+        SplatWindow()
     }
 }

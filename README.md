@@ -1,6 +1,6 @@
-# jmcomic-psp
+# jmviewer-psp
 
-JM 漫画阅读器的 **PICO Spatial（安卓 XR / PICO OS 6）空间版**。把原来的 2D 漫画 App 重做成 PICO 空间应用：多窗口 + 侧栏 Subwindow 的空间 UI，漫画页在空间里以 3D 面板渲染，并支持把普通 2D 漫画页实时转成立体（SBS）画面。
+JM 阅览器的 **PICO Spatial（安卓 XR / PICO OS 6）空间版**。把原来的 2D 漫画 App 重做成 PICO 空间应用：多窗口 + 侧栏 Subwindow 的空间 UI，漫画页在空间里以 3D 面板渲染，支持实时立体、单页分镜与局部 3DGS 查看。
 
 - 包名：`com.jmviewer`
 - 版本：`2.1.12`（versionCode 1）
@@ -16,8 +16,9 @@ JM 漫画阅读器的 **PICO Spatial（安卓 XR / PICO OS 6）空间版**。把
   - 单页 / 双页（双页宽度按漫画实际宽高比自适应）。
   - 翻页模式（点左右翻页）与**滚动模式**（捏住画面连续下滑，加载上下相邻页带）。
   - 懒加载占位：未加载完成的页先占位，随滚动按需加载并预取。
-  - 实时立体（默认关闭）：ZipDepth 深度模型推理 → 深度图 → 位移网格，强度 / 反向 / 亮度可调。深度模型已确认可用，立体效果还有优化空间。
-  - 页码角标、缩略图跳转、工具栏不遮挡画面。
+  - 实时立体（默认关闭）：ZipDepth ONNX 深度模型推理 → 深度图 → 位移网格，强度 / 亮度可调；PICO 真机优先使用 QNN HTP NPU，并带 CPU 回退。
+  - 分镜：识别单页中的不规则分格，可将局部画面作为 3DGS 面板叠加查看；3DGS 查看器提供独立窗口，便于与漫画页分开摆放。
+  - 页码角标、缩略图跳转、阅读进度与分镜计算进度反馈。
 - **搜索**：分类 / 排序 / 时间筛选；详情页的作者、标签可直接点击发起搜索。
 - **书库与下载**：本地书架、章节下载（前台服务）、下载队列。
 - **图片解密**：按 JM 切片规则还原被切块的图片。
@@ -27,17 +28,22 @@ JM 漫画阅读器的 **PICO Spatial（安卓 XR / PICO OS 6）空间版**。把
 ```
 app/src/main/
 ├── AndroidManifest.xml
-├── assets/depth/zipdepth_256_int8dr.tflite   # 实时立体用的深度模型
+├── assets/zipdepth.onnx                    # 实时立体用的 ZipDepth ONNX 模型
+├── assets/iw3_light_inpaint_full.onnx      # 3DGS 局部补全模型
+├── assets/qnn_skel/                        # QNN HTP 模型骨架
+├── assets/zipdepth/                        # ZipDepth 固定输入形状
+├── jniLibs/                                # 预编译 ONNX Runtime / QNN / 补全运行库
 ├── java/com/jmviewer/
 │   ├── Main.kt / JMApp.kt / AppBus.kt        # 入口、Application、跨窗口事件总线
 │   ├── content/                              # ComicSession（页面/深度/滚动带）+ ReaderWindow
-│   ├── stereo/                               # 立体渲染、深度估计、启发式深度、参数
+│   ├── stereo/                               # 立体渲染、ZipDepth 推理、补全、参数
+│   ├── panel/                                # 分镜切分、局部深度/3DGS 与面板会话
 │   ├── net/                                  # JM 接口客户端、加解密、解析、图片加载
 │   ├── image/                                # 图片切片还原
 │   ├── data/                                 # 数据模型、偏好、书库存储、下载服务
 │   ├── vm/                                   # ViewModel
 │   ├── ui/                                   # SpatialUI 界面（窗口容器、侧栏、各页面）
-│   └── platform/                             # LaunchActivity / ReaderActivity
+│   └── platform/                             # LaunchActivity / ReaderActivity / SplatActivity
 └── res/                                      # 图标（3D 分层 + SDF）、主题、xml 配置
 ```
 
@@ -64,12 +70,12 @@ spatial.tools.dir=<PICO SDK 路径>
 
 - PICO Spatial SDK 通过 `com.pico.spatial:bom:6.3.4` 引入，仓库为公开 Maven `https://artifact.bytedance.com/repository/Volcengine`。
 - UI 全部使用 SpatialUI（`com.pico.spatial.ui.*` + `PicoTheme`），不使用 Material3。SpatialUI 的 compose fork 仍占用 `androidx.compose.*` 包名，因此 `app/build.gradle.kts` 末尾保留 `resolutionStrategy.exclude(...)`。
-- TensorFlow Lite 走公开 Maven 坐标 `org.tensorflow:tensorflow-lite(-api):2.16.1`，不从本地仓库或私有源拉取。
-- ABI 限定 `arm64-v8a`（VibeLab 云端打包面向 PICO 真机）；工程不含 C/C++ 源码，只有预编译 native 依赖（公开 Maven AAR 内嵌 .so）。
+- 实时立体使用 ONNX Runtime / QNN 依赖，并随仓库附带 `app/libs/onnxruntime-zipdepth-1.30.0.aar`、`app/src/main/jniLibs/` 下的预编译运行库与 `app/src/main/assets/` 下的模型资源。
+- ABI 包含 `arm64-v8a`（PICO 真机，QNN HTP NPU）与 `x86_64`（桌面模拟器 CPU 回退）。工程不含 C/C++ 源码，只有预编译 native 依赖；这些文件体积较大，首次克隆会下载约两百 MB 的资源。
 
 ## 已知限制
 
-- 实时立体的深度模型已确认可用，但**当前立体效果一般，还需要继续优化**（深度边缘、层次分离、面板内视差强度都还有提升空间）。
+- 实时立体与局部 3DGS 的推理速度、画质和可支持的场景复杂度取决于设备与画面内容；NPU 路径主要面向 PICO 真机，其他设备走 CPU 回退。
 - 滚动模式下的页面带按需加载，弱网时会出现占位页，属预期行为。
 
 ## 免责声明

@@ -17,8 +17,20 @@ android {
         versionName = "2.1.12"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
-        // VibeLab 云端打包面向 PICO 真机（arm64）；x86_64 仅为本地模拟器调试遗留，提交时不打包。
-        ndk { abiFilters.addAll(listOf("arm64-v8a")) }
+        // 同时打包 arm64（真机 HTP NPU）和 x86_64（模拟器 CPU 深度推理，模拟器进程为原生 x86_64）。
+        ndk { abiFilters.addAll(listOf("arm64-v8a", "x86_64")) }
+    }
+
+    packaging {
+        jniLibs {
+            useLegacyPackaging = true
+            // ZipDepth 只使用 HTP V81（B3110 / XR2 Gen2），按 BiCoBiCo 排除其余后端库减小 APK 体积。
+            excludes += "**/libQnnGpu.so"
+            excludes += "**/libQnnDsp*.so"
+            for (version in listOf(68, 69, 73, 75, 79, 85)) {
+                excludes += "**/libQnnHtpV${version}*.so"
+            }
+        }
     }
 
     // VibeLab 由创作者平台统一签名：仓库内不配置 release 签名，也不引用任何 keystore。
@@ -67,9 +79,13 @@ dependencies {
     implementation(libs.kotlinx.serialization.json)
     implementation(libs.kotlinx.coroutines.android)
     implementation(libs.coil.compose)
-    // TensorFlow Lite 从公开 Maven Central 拉取，仓库内不含本地 AAR / 私有源。
-    implementation("org.tensorflow:tensorflow-lite:2.16.1")
-    implementation("org.tensorflow:tensorflow-lite-api:2.16.1")
+    // 与 BiCoBiCo 对齐：ZipDepth ONNX Base + QNN HTP NPU（V81）+ CPU 回退。
+    // arm64 使用带 QNN EP 接口的本地 ORT AAR；x86_64（模拟器）取官方 ORT 的 x86_64 so 合并进来（见下方 mergeX86Ort 任务）。
+    implementation(files("libs/onnxruntime-zipdepth-1.30.0.aar"))
+    implementation("com.qualcomm.qti:onnxruntime-android-qnn:2.9.0") {
+        exclude(group = "com.microsoft.onnxruntime", module = "onnxruntime-android")
+    }
+    implementation("com.qualcomm.qti:qnn-runtime:2.53.0")
     testImplementation(libs.junit)
     androidTestImplementation(libs.androidx.junit)
     androidTestImplementation(libs.androidx.espresso.core)

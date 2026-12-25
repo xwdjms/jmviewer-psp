@@ -1,7 +1,12 @@
 package com.jmviewer.content
 
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
@@ -30,6 +35,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
@@ -38,6 +44,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.jmviewer.SPLAT_WINDOW
+import com.jmviewer.panel.PanelSession
 import com.jmviewer.stereo.StereoOptions
 import com.jmviewer.ui.Action
 import com.jmviewer.ui.WindowName
@@ -52,6 +60,8 @@ import com.pico.spatial.ui.design.SliderDefaults
 import com.pico.spatial.ui.design.Switch
 import com.pico.spatial.ui.design.Text
 import com.pico.spatial.ui.foundation.content.SpatialView
+import com.pico.spatial.ui.foundation.gesture.TargetEntity
+import com.pico.spatial.ui.foundation.gesture.detectSpatialTransformGesture
 import com.pico.spatial.ui.foundation.layout.depth
 import com.pico.spatial.ui.foundation.material.backgroundMaterial
 import com.pico.spatial.ui.platform.LengthUnit
@@ -74,6 +84,7 @@ import kotlin.math.roundToInt
  *   画面区只上传当前可见那一段（原始分辨率），没下载完的页先画懒加载占位符，后台补齐后原地替换。
  * - 控制区在画面下方（不进画面），两行紧凑排布：第一行按钮 + 开关，第二行三条滑块。
  * - 实时 3D 默认关闭（进入先看平面页，点开关后才算深度）；景深 = 立体强度。
+ * - 分镜模式：按格子自动切分镜，单击分镜生成 3DGS；生成后拖拽旋转 / 捏合缩放（照 spatial-snap）。
  */
 @Composable
 internal fun WindowContainerScope.ReaderWindow() {
@@ -101,24 +112,53 @@ private fun ReaderBody(vm: ReaderViewModel, state: ReaderState) {
     val context = LocalContext.current
     val density = LocalDensity.current
     val session = remember { ComicSession(context) }
+    val panels = remember { PanelSession(context) }
     val scope = rememberCoroutineScope()
     DisposableEffect(session) { onDispose { session.close() } }
+    DisposableEffect(panels) { onDispose { panels.close() } }
 
     WindowName("阅读", if (state.albumName.isNotBlank()) "${state.albumName} · ${state.chapterName}" else "")
 
     var strength by remember { mutableFloatStateOf(.6f) }
-    var reverse by remember { mutableStateOf(false) }
     var brightness by remember { mutableFloatStateOf(1f) }
     var doublePage by remember { mutableStateOf(false) }
     var scroll by remember { mutableStateOf(false) }
     var live3d by remember { mutableStateOf(false) }
+    var aiFill by remember { mutableStateOf(false) }
+    var panelMode by remember { mutableStateOf(false) }
     var lastRequestedSize by remember { mutableStateOf("") }
     var flingJob by remember { mutableStateOf<Job?>(null) }
 
     val spread = if (doublePage && !scroll) 2 else 1
     val navigator = LocalSpatialNavigator.current
 
-    fun push() = session.updateOptions(StereoOptions(strength, reverse, brightness))
+    // 反向立体已移除：始终按正常左右眼次序输出，保留景深和亮度调节。
+    fun push() = session.updateOptions(StereoOptions(strength, false, brightness))
+
+    // 分镜生成完成后，把 PLY 交给独立的 Splat 窗口。该窗口只有高斯点云，
+    // 没有漫画平面、深度网格或 HD 投影叠层，所以不会被阅读页挡住。
+    DisposableEffect(panels, navigator) {
+        panels.onSplatGenerated = { payload ->
+            runCatching {
+                val args = android.os.Bundle().apply {
+                    putString(EXTRA_SPLAT_PATH, payload.file.absolutePath)
+                    putInt(EXTRA_SPLAT_PANEL_INDEX, payload.panelIndex)
+                    putFloat(EXTRA_SPLAT_Z_NEAR, payload.bounds.zNear)
+                    putFloat(EXTRA_SPLAT_CENTER_X, payload.bounds.frontCx)
+                    putFloat(EXTRA_SPLAT_CENTER_Y, payload.bounds.frontCy)
+                    putFloat(EXTRA_SPLAT_WIDTH, payload.bounds.frontW)
+                    putFloat(EXTRA_SPLAT_HEIGHT, payload.bounds.frontH)
+                    putInt(EXTRA_SPLAT_VERTICES, payload.bounds.vertexCount)
+                }
+                navigator.openWindowContainer(SPLAT_WINDOW, "splat-${payload.panelIndex}-${System.nanoTime()}", args)
+                true
+            }.getOrElse { err ->
+                android.util.Log.w("ReaderWindow", "open splat window failed", err)
+                false
+            }
+        }
+        onDispose { panels.onSplatGenerated = null }
+    }
 
     // Launch spread starts at an aligned page boundary, same rule as the session.
     val alignedPage = if (state.total <= 0) 0 else (state.currentPage / spread) * spread
@@ -177,6 +217,16 @@ private fun ReaderBody(vm: ReaderViewModel, state: ReaderState) {
     LaunchedEffect(scroll) {
         flingJob?.cancel()
         session.applyScrollMode(scroll)
+        panelMode = false
+        panels.toggle(false, "", null)
+    }
+
+    // 分镜帧同步：画面/深度更新（翻页、实时立体完成、尺寸变化）时把当前位图交给分镜会话。
+    LaunchedEffect(session.frameSeq, panelMode, scroll) {
+        if (!panelMode) { panels.onPage("", null, false); return@LaunchedEffect }
+        if (scroll) return@LaunchedEffect
+        val (key, bmp, _) = session.panelPage()
+        panels.onPage(key, bmp, true)
     }
 
     fun next() {
@@ -226,6 +276,41 @@ private fun ReaderBody(vm: ReaderViewModel, state: ReaderState) {
                 )
                 LaunchedEffect(widthMeters, heightMeters) {
                     session.resize(widthMeters, heightMeters)
+                }
+
+                // 分镜框叠加层：按画面实际显示区域（等比居中）画每个分镜的边框。
+                if (panelMode && !scroll) {
+                    val list = panels.panels
+                    val picAspect = session.contentAspect
+                    Canvas(modifier = Modifier.fillMaxSize()) {
+                        if (list.isEmpty() || picAspect <= 0f) return@Canvas
+                        val boxAspect = size.width / size.height.coerceAtLeast(1f)
+                        val pw: Float
+                        val ph: Float
+                        if (boxAspect > picAspect) { ph = size.height; pw = size.height * picAspect }
+                        else { pw = size.width; ph = size.width / picAspect }
+                        val ox = (size.width - pw) * 0.5f
+                        val oy = (size.height - ph) * 0.5f
+                        for ((i, p) in list.withIndex()) {
+                            val left = ox + p.left * pw
+                            val top = oy + p.top * ph
+                            val w = p.width * pw
+                            val h = p.height * ph
+                            if (i == panels.selected) {
+                                drawRect(
+                                    color = Color(0x33FF4081),
+                                    topLeft = Offset(left, top),
+                                    size = androidx.compose.ui.geometry.Size(w, h),
+                                )
+                            }
+                            drawRect(
+                                color = if (i == panels.selected) Color(0xFFFF4081) else Color(0xCCFFC107),
+                                topLeft = Offset(left, top),
+                                size = androidx.compose.ui.geometry.Size(w, h),
+                                style = androidx.compose.ui.graphics.drawscope.Stroke(width = if (i == panels.selected) 6f else 3f),
+                            )
+                        }
+                    }
                 }
 
                 if (scroll) {
@@ -281,6 +366,8 @@ private fun ReaderBody(vm: ReaderViewModel, state: ReaderState) {
                                 )
                             },
                     )
+                } else if (panelMode) {
+                    Box(modifier = Modifier.fillMaxSize()) // 3DGS 已独立成窗；阅读页只保留分镜选择框。
                 } else {
                     Row(modifier = Modifier.fillMaxSize()) {
                         Box(
@@ -307,16 +394,30 @@ private fun ReaderBody(vm: ReaderViewModel, state: ReaderState) {
                 }
             }
             val badgeText = when {
+                panels.splatBusy -> panels.status.ifBlank { "正在生成 3DGS…" }
+                panels.splitBusy -> panels.status.ifBlank { "正在切分分镜…" }
                 state.loading -> "正在加载章节…"
                 state.error != null -> "加载失败：${state.error}"
                 scroll -> {
                     val base = "第 ${session.scrollPage + 1}/${state.total.coerceAtLeast(1)} 页 · 滚动"
                     if (session.stripBusy) "$base · 加载中…" else base
                 }
-                else -> session.status
+                panelMode && panels.status.isNotBlank() -> panels.status
+                else -> if (!scroll && session.aiFill && session.aiState.isNotBlank())
+                    "${session.status} · ${session.aiState}" else session.status
             }
-            val badgeBusy = state.loading || if (scroll) session.stripBusy else session.busy
-            StatusBadge(badgeText, badgeBusy, Modifier.align(Alignment.TopCenter))
+            val badgeBusy = panels.splatBusy || panels.splitBusy || state.loading ||
+                if (scroll) session.stripBusy else session.busy
+            StatusBadge(
+                text = badgeText,
+                busy = badgeBusy,
+                progress = when {
+                    panels.splatBusy -> panels.splatProgress
+                    panels.splitBusy -> panels.splitProgress
+                    else -> null
+                },
+                modifier = Modifier.align(Alignment.TopCenter),
+            )
         }
 
         // ---------- 控制区：独立在画面下方，不覆盖画面 ----------
@@ -378,6 +479,20 @@ private fun ReaderBody(vm: ReaderViewModel, state: ReaderState) {
                     selected = scroll,
                     onClick = { if (!scroll) doublePage = false; scroll = !scroll },
                 )
+                Action(
+                    label = "分镜",
+                    selected = panelMode,
+                    enabled = !scroll,
+                    onClick = {
+                        panelMode = !panelMode
+                        if (panelMode) {
+                            val (key, bmp, _) = session.panelPage()
+                            panels.toggle(true, key, bmp)
+                        } else {
+                            panels.toggle(false, "", null)
+                        }
+                    },
+                )
                 Spacer(Modifier.weight(1f))
                 Text("实时3D", fontSize = 16.sp, color = secondary, maxLines = 1)
                 Switch(
@@ -387,8 +502,19 @@ private fun ReaderBody(vm: ReaderViewModel, state: ReaderState) {
                         session.useLiveEstimate(it)
                     },
                 )
-                Text("反向", fontSize = 16.sp, color = secondary, maxLines = 1)
-                Switch(checked = reverse, onCheckedChange = { reverse = it; push() })
+                Text("AI补洞", fontSize = 16.sp, color = secondary, maxLines = 1)
+                Switch(
+                    checked = aiFill,
+                    onCheckedChange = {
+                        aiFill = it
+                        // AI 补洞要喂真实深度，没开实时 3D 时顺手打开。
+                        if (it && !live3d) {
+                            live3d = true
+                            session.useLiveEstimate(true)
+                        }
+                        session.setAiFill(it)
+                    },
+                )
             }
 
             // 第二行：进度 + 景深 + 亮度，三条滑块按权重平分剩余宽度。
@@ -434,7 +560,7 @@ private fun ReaderBody(vm: ReaderViewModel, state: ReaderState) {
 }
 
 @Composable
-private fun StatusBadge(text: String, busy: Boolean, modifier: Modifier = Modifier) {
+private fun StatusBadge(text: String, busy: Boolean, progress: Float? = null, modifier: Modifier = Modifier) {
     Box(
         modifier = modifier
             .padding(top = 14.dp)
@@ -444,19 +570,48 @@ private fun StatusBadge(text: String, busy: Boolean, modifier: Modifier = Modifi
             .padding(horizontal = 20.dp, vertical = 8.dp),
         contentAlignment = Alignment.Center,
     ) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            if (busy) {
-                CircularProgressIndicator(modifier = Modifier.size(20.dp))
-                Spacer(Modifier.width(12.dp))
+        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                if (busy) {
+                    CircularProgressIndicator(modifier = Modifier.size(20.dp))
+                    Spacer(Modifier.width(12.dp))
+                }
+                Text(
+                    text = text,
+                    color = primary,
+                    fontSize = 16.sp,
+                    lineHeight = 21.sp,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 2,
+                )
             }
-            Text(
-                text = text,
-                color = primary,
-                fontSize = 16.sp,
-                lineHeight = 21.sp,
-                fontWeight = FontWeight.Medium,
-                maxLines = 2,
-            )
+            if (progress != null) {
+                Spacer(Modifier.height(8.dp))
+                val p = progress.coerceIn(0f, 1f)
+                // 线性进度条：3DGS 生成各阶段（裁剪 / 深度 / 高斯 / 加载）对应的完成比例。
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(6.dp)
+                        .clip(RoundedCornerShape(3.dp))
+                        .background(Color(0x33FFFFFF)),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth(p.coerceAtLeast(0.02f))
+                            .height(6.dp)
+                            .clip(RoundedCornerShape(3.dp))
+                            .background(Color(0xFFFF4081)),
+                    )
+                }
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    text = "${(p * 100).toInt()}%",
+                    color = secondary,
+                    fontSize = 13.sp,
+                    maxLines = 1,
+                )
+            }
         }
     }
 }

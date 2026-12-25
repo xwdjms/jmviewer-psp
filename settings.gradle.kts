@@ -19,6 +19,13 @@ dependencyResolutionManagement {
     repositories {
         google()
         mavenCentral()
+        // 国内镜像加速 Qualcomm QNN / Maven Central 下载（BiCoBiCo ZipDepth 依赖）。
+        maven {
+            url = uri("https://maven.aliyun.com/repository/central")
+        }
+        maven {
+            url = uri("https://maven.aliyun.com/repository/google")
+        }
         maven {
             url = uri("https://artifact.bytedance.com/repository/Volcengine")
         }

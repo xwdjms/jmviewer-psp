@@ -8,6 +8,7 @@ import com.jmviewer.data.Prefs
 import com.jmviewer.net.JmClient
 import com.jmviewer.net.JmConstants
 import com.jmviewer.net.buildImageLoader
+import com.yuha.picosharpqnn.qnn.QnnSharpPipeline
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -28,12 +29,23 @@ class JMApp : Application() {
     lateinit var imageLoader: ImageLoader
         private set
 
+    /** 真·ML-Sharp (SHARP) QNN HTP 3DGS 推理管线；模型权重放在应用外部目录 qnn_bin/v81。 */
+    val sharpPipeline: QnnSharpPipeline by lazy { QnnSharpPipeline(this) }
+
     /** 应用级作用域：不随任何页面销毁，用于预热 / 后台同步 */
     val appScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     override fun onCreate() {
         super.onCreate()
         instance = this
+        // ML-Sharp (SHARP) QNN HTP native pipeline. Only the arm64 package carries libsharp_qnn.so.
+        if (android.os.Build.SUPPORTED_ABIS?.contains("arm64-v8a") == true) {
+            try {
+                System.loadLibrary("sharp_qnn")
+            } catch (t: Throwable) {
+                android.util.Log.e("JMApp", "sharp_qnn load failed", t)
+            }
+        }
         prefs = Prefs(this)
         library = LibraryStore(this)
         client = JmClient(object : JmClient.HostSettings {

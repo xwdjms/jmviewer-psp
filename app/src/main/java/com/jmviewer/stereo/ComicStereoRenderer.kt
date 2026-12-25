@@ -40,6 +40,9 @@ internal class ComicStereoRenderer(private val output: Surface) {
     private var spanLoc = -1
     private var vStartLoc = -1
     private var verticalFadeLoc = -1
+    private var sbsModeLoc = -1
+    /** 0 = 原 GPU 逆向光栅（每帧传原页 + 深度）；1 = 直接显示外部算好的 SBS 合成帧（IW3+AI 补洞）。 */
+    private var sbsMode = 0
 
     private var options = StereoOptions()
     private var hasFrame = false
@@ -78,6 +81,7 @@ internal class ComicStereoRenderer(private val output: Surface) {
     fun setFrame(rgba: ByteBuffer, w: Int, h: Int, depth: ByteArray, side: Int) = gl.post {
         if (closed) return@post
         try {
+            sbsMode = 0
             rgba.rewind()
             glActiveTexture(GL_TEXTURE0)
             glBindTexture(GL_TEXTURE_2D, textures[0])
@@ -100,6 +104,32 @@ internal class ComicStereoRenderer(private val output: Surface) {
             Log.i(TAG, "frame ${w}x$h depth ${side}x$side -> ${width}x$height")
         } catch (e: Throwable) {
             Log.w(TAG, "frame upload failed: ${e.javaClass.simpleName} ${e.message?.take(160)}")
+        }
+    }
+
+    /**
+     * 上传一张已经合成好的 SBS RGBA 图（左眼占 [0,.5)，右眼占 [.5,1)，整行扫描），
+     * 着色器把它原样铺到双眼纹理上，仅保留亮度控制。之后调用 [setFrame] 会切回逆向光栅。
+     */
+    fun setSbsFrame(rgba: ByteBuffer, w: Int, h: Int) = gl.post {
+        if (closed) return@post
+        try {
+            rgba.rewind()
+            glActiveTexture(GL_TEXTURE0)
+            glBindTexture(GL_TEXTURE_2D, textures[0])
+            if (w != videoW || h != videoH) {
+                glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba)
+                videoW = w
+                videoH = h
+            } else {
+                glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, rgba)
+            }
+            sbsMode = 1
+            hasFrame = true
+            draw()
+            Log.i(TAG, "sbs frame ${w}x$h -> ${width}x$height")
+        } catch (e: Throwable) {
+            Log.w(TAG, "sbs upload failed: ${e.javaClass.simpleName} ${e.message?.take(160)}")
         }
     }
 
@@ -150,6 +180,7 @@ internal class ComicStereoRenderer(private val output: Surface) {
         spanLoc = glGetUniformLocation(program, "spanV")
         vStartLoc = glGetUniformLocation(program, "vStart")
         verticalFadeLoc = glGetUniformLocation(program, "verticalFade")
+        sbsModeLoc = glGetUniformLocation(program, "sbsMode")
 
         glGenTextures(textures.size, textures, 0)
         for (i in textures.indices) {
@@ -189,6 +220,7 @@ internal class ComicStereoRenderer(private val output: Surface) {
         glUniform1f(spanLoc, options.spanV.coerceIn(.02f, 1f))
         glUniform1f(vStartLoc, options.vStart.coerceIn(0f, 1f - options.spanV.coerceIn(.02f, 1f)))
         glUniform1f(verticalFadeLoc, options.verticalFade.coerceIn(0f, 1f))
+        glUniform1f(sbsModeLoc, if (sbsMode == 1) 1f else 0f)
         glClearColor(0f, 0f, 0f, 0f)
         glClear(GL_COLOR_BUFFER_BIT)
         glDrawArrays(GL_TRIANGLE_STRIP, 0, 4)
@@ -229,9 +261,16 @@ internal class ComicStereoRenderer(private val output: Surface) {
             uniform float spanV;
             uniform float vStart;
             uniform float verticalFade;
+            uniform float sbsMode;
             varying vec2 uv;
             vec3 sampleVideo(vec2 page) { return texture2D(video, page).rgb; }
             void main() {
+                if (sbsMode > 0.5) {
+                    // 外部已合成好的 SBS 帧：左眼在纹理左半、右眼在右半，直接按 uv 取样；
+                    // 纹理第 0 行是画面顶部，所以纵向翻转一次。
+                    gl_FragColor = vec4(texture2D(video, vec2(uv.x, 1. - uv.y)).rgb * brightness, 1.);
+                    return;
+                }
                 vec2 p = vec2(fract(uv.x * 2.), uv.y);
                 // 页面坐标（v=0 是页顶）：p.y=1 是画面上沿。滚动模式下只取 [vStart, vStart+spanV] 这段。
                 float pageY = vStart + (1. - p.y) * spanV;

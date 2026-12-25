@@ -21,6 +21,7 @@ import com.jmviewer.image.ImageUnscrambler
 import com.jmviewer.stereo.ComicPage
 import com.jmviewer.stereo.ComicPagePixels
 import com.jmviewer.stereo.ComicStereoRenderer
+import com.jmviewer.stereo.Iw3Stereo
 import com.jmviewer.stereo.StereoOptions
 import com.jmviewer.stereo.ZipDepth
 import com.jmviewer.vm.ReaderViewModel
@@ -38,6 +39,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.File
 import java.io.IOException
+import java.nio.ByteOrder
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import kotlin.math.abs
@@ -79,6 +81,17 @@ internal class ComicSession(context: Context) {
     private var renderer: ComicStereoRenderer? = null
     private var zip: ZipDepth? = null
 
+    // ---- AI 补洞：IW3 前向熔接 + LightInpaint（ONNX / ORT CPU）----
+    private val aiPool = Executors.newSingleThreadExecutor { r -> Thread(r, "comic-iw3").apply { isDaemon = true } }
+    @Volatile private var aiWorker: Iw3Stereo? = null
+    private var aiToken = 0
+    /** AI 补洞开关（界面的 Switch 读写）：用 IW3 前向熔接替代 GPU 逆向光栅，遮挡洞交给 AI 填补。仅整页/双页模式。 */
+    private var aiFillState by mutableStateOf(false)
+    val aiFill: Boolean get() = aiFillState
+    /** 补洞状态文本，界面可显示在开关旁。 */
+    var aiState by mutableStateOf("")
+        private set
+
     /** 界面层读它来停掉惯性滚动协程。 */
     @Volatile var closed = false
         private set
@@ -105,6 +118,17 @@ internal class ComicSession(context: Context) {
 
     var options by mutableStateOf(StereoOptions())
         private set
+
+    /** 画面/深度更新后回调（主线程），分镜 3DGS 会话用它同步当前页位图与深度。 */
+    var frameListener: (() -> Unit)? = null
+
+    var frameSeq by mutableIntStateOf(0)
+        private set
+
+    private fun notifyFrame() {
+        frameSeq++
+        runCatching { frameListener?.invoke() }
+    }
 
     // -------------------------------------------------------------- 滚动模式状态
 
@@ -207,8 +231,14 @@ internal class ComicSession(context: Context) {
         }
         rebuildMesh()
         val aspect = if (surfaceAspect > 0f) surfaceAspect else w / h
+        val prevScale = options.scale
         options = options.copy(scale = panelScale(aspect))
         renderer?.configure(options)
+        if (aiFill && !scrollMode && options.scale != prevScale) {
+            val p = lastPacked
+            val d = lastDepth
+            if (p != null && d != null && isRealDepth(d)) scheduleAi(p, d)
+        }
     }
 
     // -------------------------------------------------------------- 滚动（整章长卷）
@@ -218,6 +248,8 @@ internal class ComicSession(context: Context) {
      */
     fun applyScrollMode(enabled: Boolean) {
         if (closed || scrollMode == enabled) return
+        aiToken++
+        if (enabled && aiFill) aiState = "滚动模式不支持 AI 补洞"
         scrollMode = enabled
         bitmapLimit = if (enabled) SCROLL_BITMAP_LIMIT else 14
         pendingFrame = null
@@ -742,6 +774,9 @@ internal class ComicSession(context: Context) {
             lastDepth = flat
             depthFromModel = false
             renderer?.setFrame(packed.rgba, packed.width, packed.height, flat, ComicPage.SIDE)
+            aiToken++
+            if (aiFill) aiState = "等待实时深度…"
+            notifyFrame()
             setStatus(token, if (spreadSize > 1)
                 "第 ${currentIndices.first() + 1}–${currentIndices.last() + 1}/${pages.size} 页 · 平面模式"
             else "第 ${currentIndices.first() + 1}/${pages.size} 页 · 平面模式")
@@ -753,6 +788,8 @@ internal class ComicSession(context: Context) {
             lastDepth = depth
             depthFromModel = true
             renderer?.setFrame(packed.rgba, packed.width, packed.height, depth, ComicPage.SIDE)
+            if (aiFill) scheduleAi(packed, depth)
+            notifyFrame()
             setStatus(token, if (spreadSize > 1)
                 "第 ${currentIndices.first() + 1}–${currentIndices.last() + 1}/${pages.size} 页 · 实时立体 · $engineName"
             else "第 ${currentIndices.first() + 1}/${pages.size} 页 · 实时立体 · $engineName")
@@ -763,6 +800,7 @@ internal class ComicSession(context: Context) {
     }
 
     fun updateOptions(next: StereoOptions) {
+        val prev = options
         options = next.copy(
             scale = options.scale,
             spanV = options.spanV,
@@ -770,6 +808,77 @@ internal class ComicSession(context: Context) {
             verticalFade = options.verticalFade,
         )
         renderer?.configure(options)
+        // 景深/反向/投影比例变化会改变前向熔接的落点，需要重新合成；亮度只影响着色器，不用重算。
+        if (aiFill && !scrollMode &&
+            (options.strength != prev.strength || options.reverse != prev.reverse || options.scale != prev.scale)) {
+            val p = lastPacked
+            val d = lastDepth
+            if (p != null && d != null && isRealDepth(d)) scheduleAi(p, d)
+        }
+    }
+
+    // -------------------------------------------------------------- AI 补洞
+
+    private fun isRealDepth(depth: ByteArray): Boolean {
+        for (b in depth) if ((b.toInt() and 255) != 127) return true
+        return false
+    }
+
+    /**
+     * 打开/关闭 AI 补洞。关闭后立刻回到 GPU 光栅立体；打开后用当前页的真实深度在后台线程合成。
+     * 还没拿到真实深度（刚翻页 / 实时 3D 关闭）时只挂起，等 computeDepth 完成后再自动触发。
+     */
+    fun setAiFill(enabled: Boolean) {
+        if (closed || aiFillState == enabled) return
+        aiFillState = enabled
+        if (!enabled) {
+            aiToken++
+            aiState = ""
+            if (!scrollMode) {
+                val p = lastPacked
+                val d = lastDepth
+                if (p != null && d != null) renderer?.setFrame(p.rgba, p.width, p.height, d, ComicPage.SIDE)
+            }
+            return
+        }
+        val p = lastPacked
+        val d = lastDepth
+        if (p != null && d != null && !scrollMode && isRealDepth(d)) {
+            scheduleAi(p, d)
+        } else {
+            aiState = if (scrollMode) "滚动模式不支持 AI 补洞" else "等待实时深度…"
+        }
+    }
+
+    /** 单线程后台跑 IW3 合成。每换页 / 参数变化 / 关闭都递增 aiToken，旧任务的结果直接丢弃。 */
+    private fun scheduleAi(packed: ComicPagePixels, depth: ByteArray) {
+        if (!aiFill || closed || scrollMode) return
+        val mine = ++aiToken
+        val opts = options
+        if (!aiState.startsWith("AI 已补洞")) aiState = "AI 补洞计算中…"
+        aiPool.execute {
+            try {
+                // 拖滑块会连续触发，稍等一下把中间的改动合并掉。
+                Thread.sleep(160)
+                if (closed || mine != aiToken || !aiFill || scrollMode || lastPacked !== packed) return@execute
+                val worker = aiWorker ?: Iw3Stereo {
+                    context.assets.open(IW3_MODEL_ASSET).use { it.readBytes() }
+                }.also { aiWorker = it }
+                val cancelled = { closed || mine != aiToken || !aiFill || scrollMode }
+                val res = worker.synthesize(packed, depth, opts, cancelled) ?: return@execute
+                main.post {
+                    if (closed || mine != aiToken || !aiFill || scrollMode) return@post
+                    val r = renderer ?: return@post
+                    r.setSbsFrame(res.rgba, res.width, res.height)
+                    aiState = "AI 已补洞 ${res.holes}px"
+                    Log.i(TAG, "AI fill: holes=${res.holes} (L=${res.leftHoles} R=${res.rightHoles}) " +
+                        "sbs=${res.width}x${res.height} warp=${res.warpMs}ms inpaint=${res.inpaintMs}ms total=${res.ms}ms")
+                }
+            } catch (e: Throwable) {
+                Log.w(TAG, "AI fill failed: ${e.javaClass.simpleName} ${e.message?.take(160)}", e)
+                main.post { if (!closed && mine == aiToken) aiState = "AI 补洞失败：${e.javaClass.simpleName}" }
+            }
+        }
     }
 
     // -------------------------------------------------------------- loading
@@ -862,8 +971,16 @@ internal class ComicSession(context: Context) {
             renderer?.setFrame(packed.rgba, packed.width, packed.height, depth, ComicPage.SIDE)
             depthFromModel = label.startsWith("实时立体")
             renderer?.configure(options)
+            if (aiFill) {
+                if (isRealDepth(depth)) scheduleAi(packed, depth)
+                else {
+                    aiToken++
+                    aiState = "等待实时深度…"
+                }
+            }
             rebuildMesh()
         }
+        notifyFrame()
     }
 
     // -------------------------------------------------------------- surface
@@ -946,6 +1063,9 @@ internal class ComicSession(context: Context) {
             } else if (lastPacked != null && lastDepth != null) {
                 next.setFrame(lastPacked!!.rgba, lastPacked!!.width, lastPacked!!.height, lastDepth!!, ComicPage.SIDE)
             }
+            val lp = lastPacked
+            val ld = lastDepth
+            if (aiFill && !scrollMode && lp != null && ld != null && isRealDepth(ld)) scheduleAi(lp, ld)
         } catch (e: Throwable) {
             status = "立体初始化失败：${e.message?.take(60)}"
             Log.w(TAG, "buildSurface failed", e)
@@ -967,9 +1087,21 @@ internal class ComicSession(context: Context) {
         return parts
     }
 
+    /**
+     * Depth map for an arbitrary cropped panel bitmap (used by the 3DGS panel generator).
+     * Runs the same ZipDepth ONNX model (or the heuristic fallback on translated emulators) on the
+     * panel's own pixels instead of reusing the whole-page depth, so the depth field lines up
+     * with the panel that is being splatted.
+     */
+    fun depthForPanel(bitmap: Bitmap): ByteArray {
+        val rgb = ComicPage.resampleBitmapToRgb(bitmap, ComicPage.SIDE)
+        return estimateDepth(rgb)
+    }
+
     private fun estimateDepth(rgb: ByteArray): ByteArray {
-        // TFLite's native kernels segfault under Houdini/ARM-translation (observed on the x86_64
-        // PICO emulator). Use the pure-Kotlin heuristic there so live 3D stays usable.
+        // Native inference kernels are unreliable under Houdini/ARM-translation (observed on the
+        // x86_64 PICO emulator with the old TFLite build). Use the pure-Kotlin heuristic there so
+        // live 3D stays usable.
         if (com.jmviewer.stereo.TranslationGuard.translated) {
             return com.jmviewer.stereo.HeuristicDepth.estimate(rgb)
         }
@@ -1000,6 +1132,8 @@ internal class ComicSession(context: Context) {
                     val packed = lastPacked ?: return@post
                     renderer?.setFrame(packed.rgba, packed.width, packed.height, depth, ComicPage.SIDE)
                     lastDepth = depth
+                    if (aiFill && !scrollMode) scheduleAi(packed, depth)
+                    notifyFrame()
                     depthFromModel = true
                     val positions = currentIndices
                     if (positions.isNotEmpty()) {
@@ -1151,6 +1285,52 @@ internal class ComicSession(context: Context) {
         return out
     }
 
+    // -------------------------------------------------------------- panels (3DGS)
+
+    /** Current video panel mesh size in meters (width, height); used to fit generated 3DGS objects. */
+    fun panelMeters(): Pair<Float, Float> {
+        val aspect = if (surfaceAspect > 0f) surfaceAspect else if (widthMeters > 0f && heightMeters > 0f) widthMeters / heightMeters else 0f
+        if (aspect <= 0f) return 0f to 0f
+        val w = if (scrollMode) widthMeters else minOf(widthMeters, heightMeters * aspect)
+        return w to (if (scrollMode) heightMeters else w / aspect)
+    }
+
+    /** Cached bitmap of the currently displayed spread for panel splitting / 3DGS. */
+    private var panelPacked: ComicPagePixels? = null
+    private var panelBitmap: Bitmap? = null
+
+    /**
+     * Returns (pageKey, bitmap, depth) for the current spread. The bitmap is built lazily from the
+     * last published RGBA pixels (same crop the video panel shows).
+     */
+    fun panelPage(): Triple<String, Bitmap?, ByteArray?> {
+        val packed = lastPacked ?: return Triple(currentKey, null, lastDepth)
+        if (panelPacked !== packed || panelBitmap == null || panelBitmap?.isRecycled == true) {
+            panelBitmap?.let { if (!it.isRecycled) it.recycle() }
+            panelBitmap = bitmapFromPixels(packed)
+            panelPacked = packed
+        }
+        return Triple(currentKey, panelBitmap, lastDepth)
+    }
+
+    private fun bitmapFromPixels(p: ComicPagePixels): Bitmap? = try {
+        val n = p.width * p.height
+        val pixels = IntArray(n)
+        val buf = p.rgba.duplicate().order(ByteOrder.nativeOrder())
+        for (i in 0 until n) {
+            val o = i * 4
+            val r = buf.get(o).toInt() and 255
+            val g = buf.get(o + 1).toInt() and 255
+            val b = buf.get(o + 2).toInt() and 255
+            val a = buf.get(o + 3).toInt() and 255
+            pixels[i] = (a shl 24) or (r shl 16) or (g shl 8) or b
+        }
+        Bitmap.createBitmap(pixels, p.width, p.height, Bitmap.Config.ARGB_8888)
+    } catch (e: Throwable) {
+        Log.w(TAG, "bitmapFromPixels failed", e)
+        null
+    }
+
     // -------------------------------------------------------------- close
 
     fun close() {
@@ -1170,6 +1350,11 @@ internal class ComicSession(context: Context) {
         depthPool.shutdown()
         prefetchPool.shutdown()
         bandPool.shutdown()
+        aiToken++
+        aiPool.shutdownNow()
+        val worker = aiWorker
+        aiWorker = null
+        if (worker != null) Thread({ runCatching { worker.close() } }, "comic-iw3-close").start()
         runCatching { runCatching { zip?.close() } }
         zip = null
         val release: () -> Unit = {
@@ -1186,6 +1371,8 @@ internal class ComicSession(context: Context) {
 
     private companion object {
         const val TAG = "ComicSession"
+        /** AI 补洞模型（nunif iw3 LightInpaint 导出为 ONNX，含 mask_blur 与回贴）。 */
+        const val IW3_MODEL_ASSET = "iw3_light_inpaint_full.onnx"
         const val CORNER_RADIUS = 0.012f
         /** 长卷的虚拟宽度（像素）。每页按这个宽度等比缩放后纵向拼接。 */
         const val STRIP_W = 1000f
