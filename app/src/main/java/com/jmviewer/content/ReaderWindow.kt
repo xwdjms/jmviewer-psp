@@ -2,6 +2,7 @@ package com.jmviewer.content
 
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
@@ -25,6 +26,12 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -37,10 +44,12 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.viewmodel.compose.viewModel
@@ -53,7 +62,6 @@ import com.jmviewer.ui.primary
 import com.jmviewer.ui.secondary
 import com.jmviewer.vm.ReaderState
 import com.jmviewer.vm.ReaderViewModel
-import com.pico.spatial.ui.design.CircularProgressIndicator
 import com.pico.spatial.ui.design.PicoTheme
 import com.pico.spatial.ui.design.Slider
 import com.pico.spatial.ui.design.SliderDefaults
@@ -62,6 +70,8 @@ import com.pico.spatial.ui.design.Text
 import com.pico.spatial.ui.foundation.content.SpatialView
 import com.pico.spatial.ui.foundation.gesture.TargetEntity
 import com.pico.spatial.ui.foundation.gesture.detectSpatialTransformGesture
+import com.pico.spatial.ui.foundation.layout.DepthAlignment
+import com.pico.spatial.ui.foundation.layout.alignDepth
 import com.pico.spatial.ui.foundation.layout.depth
 import com.pico.spatial.ui.foundation.material.backgroundMaterial
 import com.pico.spatial.ui.platform.LengthUnit
@@ -82,7 +92,8 @@ import kotlin.math.roundToInt
  * - 翻页模式（默认）：一屏一跨页，窗口宽度随页宽自适应（双页 = 单页宽 × 2），点击画面左/右半边翻页。
  * - 滚动模式（条漫）：整章拼成一条长卷，**捏住画面上下拖 = 连续滚动**（带惯性），不再点击翻页；
  *   画面区只上传当前可见那一段（原始分辨率），没下载完的页先画懒加载占位符，后台补齐后原地替换。
- * - 控制区在画面下方（不进画面），两行紧凑排布：第一行按钮 + 开关，第二行三条滑块。
+ * - 状态条在画面上方、控制区在画面下方，两块都不与漫画画面重叠。
+ * - 控制区两行紧凑排布：第一行按钮 + 开关，第二行进度/景深两条滑块。
  * - 实时 3D 默认关闭（进入先看平面页，点开关后才算深度）；景深 = 立体强度。
  * - 分镜模式：按格子自动切分镜，单击分镜生成 3DGS；生成后拖拽旋转 / 捏合缩放（照 spatial-snap）。
  */
@@ -106,6 +117,7 @@ internal fun WindowContainerScope.ReaderWindow() {
 
 private const val TOOLBAR_DP = 150f
 private const val PICTURE_HEIGHT_DP = 920f
+private const val STATUS_BAR_DP = 64f
 
 @Composable
 private fun ReaderBody(vm: ReaderViewModel, state: ReaderState) {
@@ -119,8 +131,7 @@ private fun ReaderBody(vm: ReaderViewModel, state: ReaderState) {
 
     WindowName("阅读", if (state.albumName.isNotBlank()) "${state.albumName} · ${state.chapterName}" else "")
 
-    var strength by remember { mutableFloatStateOf(.6f) }
-    var brightness by remember { mutableFloatStateOf(1f) }
+    var strength by remember { mutableFloatStateOf(.5f) }
     var doublePage by remember { mutableStateOf(false) }
     var scroll by remember { mutableStateOf(false) }
     var live3d by remember { mutableStateOf(false) }
@@ -132,8 +143,8 @@ private fun ReaderBody(vm: ReaderViewModel, state: ReaderState) {
     val spread = if (doublePage && !scroll) 2 else 1
     val navigator = LocalSpatialNavigator.current
 
-    // 反向立体已移除：始终按正常左右眼次序输出，保留景深和亮度调节。
-    fun push() = session.updateOptions(StereoOptions(strength, false, brightness))
+    // 反向立体、亮度调节已移除：始终按正常左右眼次序输出，只保留景深。
+    fun push() = session.updateOptions(StereoOptions(strength = strength, reverse = false))
 
     // 分镜生成完成后，把 PLY 交给独立的 Splat 窗口。该窗口只有高斯点云，
     // 没有漫画平面、深度网格或 HD 投影叠层，所以不会被阅读页挡住。
@@ -149,6 +160,11 @@ private fun ReaderBody(vm: ReaderViewModel, state: ReaderState) {
                     putFloat(EXTRA_SPLAT_WIDTH, payload.bounds.frontW)
                     putFloat(EXTRA_SPLAT_HEIGHT, payload.bounds.frontH)
                     putInt(EXTRA_SPLAT_VERTICES, payload.bounds.vertexCount)
+                    putFloat(EXTRA_SPLAT_Z_FAR, payload.bounds.zFar)
+                    putFloat(EXTRA_SPLAT_RADIUS, payload.bounds.radius)
+                    putFloat(EXTRA_SPLAT_HALF_X, payload.bounds.halfX)
+                    putFloat(EXTRA_SPLAT_HALF_Y, payload.bounds.halfY)
+                    putFloat(EXTRA_SPLAT_HALF_Z, payload.bounds.halfZ)
                 }
                 navigator.openWindowContainer(SPLAT_WINDOW, "splat-${payload.panelIndex}-${System.nanoTime()}", args)
                 true
@@ -190,7 +206,7 @@ private fun ReaderBody(vm: ReaderViewModel, state: ReaderState) {
             lastRequestedSize = "scroll"
             with(density) {
                 SpatialContainerUtils.resizeCurrentWindowContainer(
-                    context, 860.dp.roundToPx(), (PICTURE_HEIGHT_DP + TOOLBAR_DP).dp.roundToPx(),
+                    context, 860.dp.roundToPx(), (PICTURE_HEIGHT_DP + TOOLBAR_DP + STATUS_BAR_DP).dp.roundToPx(),
                 )
             }
             return@LaunchedEffect
@@ -206,7 +222,7 @@ private fun ReaderBody(vm: ReaderViewModel, state: ReaderState) {
         // clamped to a readable range (very tall strips still fit by height). The lower bound keeps
         // the control row (buttons + switches + three sliders) fully visible.
         val width = (pictureHeight * snapped).coerceIn(760f, 1900f)
-        val height = pictureHeight + TOOLBAR_DP
+        val height = pictureHeight + TOOLBAR_DP + STATUS_BAR_DP
         with(density) {
             SpatialContainerUtils.resizeCurrentWindowContainer(
                 context, width.dp.roundToPx(), height.dp.roundToPx(),
@@ -260,15 +276,25 @@ private fun ReaderBody(vm: ReaderViewModel, state: ReaderState) {
     }
 
     Column(modifier = Modifier.fillMaxSize()) {
+        // 状态/进度独立占顶部一行，不压在 3D 画面上：避开与平面网格的排序竞争，也不挡漫画。
+        Box(
+            modifier = Modifier.fillMaxWidth().height(STATUS_BAR_DP.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            ReaderStatusBadge(panels, state, scroll, session)
+        }
+
         // ---------- 画面区：翻页模式点左/右半边翻页；滚动模式捏住上下拖 ----------
-        Box(modifier = Modifier.fillMaxWidth().weight(1f)) {
+        Box(modifier = Modifier.fillMaxWidth().weight(1f).alignDepth(DepthAlignment.DepthBack)) {
             BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
                 val converter = LocalPhysicalLengthConverter.current
                 val widthMeters = converter.dpToLength(maxWidth, LengthUnit.Meters)
                 val heightMeters = converter.dpToLength(maxHeight, LengthUnit.Meters)
                 val boxWidthPx = with(density) { maxWidth.roundToPx() }.coerceAtLeast(1)
+                val boxHeightPx = with(density) { maxHeight.roundToPx() }.coerceAtLeast(1)
                 SpatialView(
-                    modifier = Modifier.fillMaxSize().depth(8.dp),
+                    // 与 2D SpatialUI 共用窗口背面：漫画不再物理性地浮在控件之前。
+                    modifier = Modifier.fillMaxSize().depth(0.dp),
                     initial = { content, _ ->
                         session.attach(widthMeters, heightMeters)
                         content.addEntity(session.panel)
@@ -296,18 +322,23 @@ private fun ReaderBody(vm: ReaderViewModel, state: ReaderState) {
                             val top = oy + p.top * ph
                             val w = p.width * pw
                             val h = p.height * ph
-                            if (i == panels.selected) {
-                                drawRect(
-                                    color = Color(0x33FF4081),
-                                    topLeft = Offset(left, top),
-                                    size = androidx.compose.ui.geometry.Size(w, h),
-                                )
+                            val active = i == panels.selected
+                            val boxSize = androidx.compose.ui.geometry.Size(w, h)
+                            if (active) {
+                                // 选中格：亮粉填充 + 深色底描边，压在亮/暗画面上都清晰可辨。
+                                drawRect(color = Color(0x55FF2D7A), topLeft = Offset(left, top), size = boxSize)
                             }
                             drawRect(
-                                color = if (i == panels.selected) Color(0xFFFF4081) else Color(0xCCFFC107),
+                                color = Color(0xE6000000),
                                 topLeft = Offset(left, top),
-                                size = androidx.compose.ui.geometry.Size(w, h),
-                                style = androidx.compose.ui.graphics.drawscope.Stroke(width = if (i == panels.selected) 6f else 3f),
+                                size = boxSize,
+                                style = androidx.compose.ui.graphics.drawscope.Stroke(width = if (active) 11f else 8f),
+                            )
+                            drawRect(
+                                color = if (active) Color(0xFFFF2D7A) else Color(0xFFFFD60A),
+                                topLeft = Offset(left, top),
+                                size = boxSize,
+                                style = androidx.compose.ui.graphics.drawscope.Stroke(width = if (active) 7f else 4f),
                             )
                         }
                     }
@@ -367,7 +398,22 @@ private fun ReaderBody(vm: ReaderViewModel, state: ReaderState) {
                             },
                     )
                 } else if (panelMode) {
-                    Box(modifier = Modifier.fillMaxSize()) // 3DGS 已独立成窗；阅读页只保留分镜选择框。
+                    // 3DGS 已独立成窗；阅读页只保留分镜选择框。
+                    // 这一层必须接管点击，否则事件被下面的 SpatialView/Canvas 吃掉，点格子没有反应。
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .pointerInput(panels, boxWidthPx, boxHeightPx) {
+                                detectTapGestures { offset ->
+                                    panels.tapAt(
+                                        offset.x,
+                                        offset.y,
+                                        boxWidthPx.toFloat(),
+                                        boxHeightPx.toFloat(),
+                                    )
+                                }
+                            },
+                    )
                 } else {
                     Row(modifier = Modifier.fillMaxSize()) {
                         Box(
@@ -393,31 +439,6 @@ private fun ReaderBody(vm: ReaderViewModel, state: ReaderState) {
                     }
                 }
             }
-            val badgeText = when {
-                panels.splatBusy -> panels.status.ifBlank { "正在生成 3DGS…" }
-                panels.splitBusy -> panels.status.ifBlank { "正在切分分镜…" }
-                state.loading -> "正在加载章节…"
-                state.error != null -> "加载失败：${state.error}"
-                scroll -> {
-                    val base = "第 ${session.scrollPage + 1}/${state.total.coerceAtLeast(1)} 页 · 滚动"
-                    if (session.stripBusy) "$base · 加载中…" else base
-                }
-                panelMode && panels.status.isNotBlank() -> panels.status
-                else -> if (!scroll && session.aiFill && session.aiState.isNotBlank())
-                    "${session.status} · ${session.aiState}" else session.status
-            }
-            val badgeBusy = panels.splatBusy || panels.splitBusy || state.loading ||
-                if (scroll) session.stripBusy else session.busy
-            StatusBadge(
-                text = badgeText,
-                busy = badgeBusy,
-                progress = when {
-                    panels.splatBusy -> panels.splatProgress
-                    panels.splitBusy -> panels.splitProgress
-                    else -> null
-                },
-                modifier = Modifier.align(Alignment.TopCenter),
-            )
         }
 
         // ---------- 控制区：独立在画面下方，不覆盖画面 ----------
@@ -517,7 +538,10 @@ private fun ReaderBody(vm: ReaderViewModel, state: ReaderState) {
                 )
             }
 
-            // 第二行：进度 + 景深 + 亮度，三条滑块按权重平分剩余宽度。
+            // 两行控制之间留出明确间隔，避免点景深时误触上排模式按钮。
+            Spacer(Modifier.height(14.dp))
+
+            // 第二行：进度 + 景深，两条滑块按权重平分剩余宽度；亮度调节已移除。
             Row(
                 modifier = Modifier.fillMaxWidth().height(36.dp),
                 verticalAlignment = Alignment.CenterVertically,
@@ -545,72 +569,125 @@ private fun ReaderBody(vm: ReaderViewModel, state: ReaderState) {
                     onValueChangeFinished = {},
                 )
                 Text("${(strength * 100).roundToInt()}", fontSize = 13.sp, color = secondary)
-                Text("亮度", fontSize = 15.sp, color = secondary)
-                Slider(
-                    modifier = Modifier.weight(1f),
-                    value = brightness,
-                    valueRange = .12f..1f,
-                    sliderSpec = SliderDefaults.Small,
-                    onValueChange = { brightness = it; push() },
-                    onValueChangeFinished = {},
-                )
             }
         }
     }
 }
 
+/** 只在这里订阅分镜/点云进度，进度高频变化时不会重组漫画区和其他按钮。 */
+@Composable
+private fun ReaderStatusBadge(
+    panels: PanelSession,
+    state: ReaderState,
+    scroll: Boolean,
+    session: ComicSession,
+) {
+    val badgeText = when {
+        panels.splatBusy -> panels.status.ifBlank { "正在生成 3DGS…" }
+        panels.splitBusy -> panels.status.ifBlank { "正在切分分镜…" }
+        state.loading -> "正在加载章节…"
+        state.error != null -> "加载失败：${state.error}"
+        scroll -> {
+            val base = "第 ${session.scrollPage + 1}/${state.total.coerceAtLeast(1)} 页 · 滚动"
+            if (session.stripBusy) "$base · 加载中…" else base
+        }
+        panels.status.isNotBlank() && (panels.splitting || panels.selected >= 0) -> panels.status
+        else -> if (!scroll && session.aiFill && session.aiState.isNotBlank())
+            "${session.status} · ${session.aiState}" else session.status
+    }
+    val badgeBusy = panels.splatBusy || panels.splitBusy || state.loading ||
+        if (scroll) session.stripBusy else session.busy
+    StatusBadge(
+        text = badgeText,
+        busy = badgeBusy,
+        progress = when {
+            panels.splatBusy -> panels.splatProgress
+            panels.splitBusy -> panels.splitProgress
+            else -> null
+        },
+    )
+}
+
 @Composable
 private fun StatusBadge(text: String, busy: Boolean, progress: Float? = null, modifier: Modifier = Modifier) {
+    val shape = RoundedCornerShape(16.dp)
+    val accent = if (busy) Color(0xFFFF4D8D) else Color(0xFFFFD54F)
+    val progressValue = progress?.coerceIn(0f, 1f)
     Box(
         modifier = modifier
-            .padding(top = 14.dp)
-            .width(360.dp)
-            .clip(RoundedCornerShape(8.dp))
-            .backgroundMaterial(style = Material.Thin)
-            .padding(horizontal = 20.dp, vertical = 8.dp),
+            .width(520.dp)
+            .clip(shape)
+            // 完全不透明的深色底，避免半透明 UI 在空间合成中逐帧变化而闪烁。
+            .background(Color(0xFF181524))
+            .border(2.dp, accent, shape)
+            .padding(horizontal = 18.dp, vertical = 8.dp),
         contentAlignment = Alignment.Center,
     ) {
-        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
+        Column(modifier = Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
+            Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 if (busy) {
-                    CircularProgressIndicator(modifier = Modifier.size(20.dp))
+                    val spin by rememberInfiniteTransition(label = "status-spin").animateFloat(
+                        initialValue = 0f,
+                        targetValue = 360f,
+                        animationSpec = infiniteRepeatable(
+                            animation = tween(850, easing = LinearEasing),
+                            repeatMode = RepeatMode.Restart,
+                        ),
+                        label = "status-spin-angle",
+                    )
+                    Canvas(Modifier.size(22.dp)) {
+                        drawArc(
+                            color = Color.White,
+                            startAngle = spin,
+                            sweepAngle = 285f,
+                            useCenter = false,
+                            style = androidx.compose.ui.graphics.drawscope.Stroke(
+                                width = 3.dp.toPx(),
+                                cap = StrokeCap.Round,
+                            ),
+                        )
+                    }
                     Spacer(Modifier.width(12.dp))
                 }
                 Text(
                     text = text,
-                    color = primary,
+                    modifier = Modifier.weight(1f),
+                    color = Color.White,
                     fontSize = 16.sp,
-                    lineHeight = 21.sp,
-                    fontWeight = FontWeight.Medium,
-                    maxLines = 2,
+                    lineHeight = 22.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
+                if (progressValue != null) {
+                    Spacer(Modifier.width(10.dp))
+                    Text(
+                        text = "${(progressValue * 100).toInt()}%",
+                        color = Color.White,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                    )
+                }
             }
-            if (progress != null) {
-                Spacer(Modifier.height(8.dp))
-                val p = progress.coerceIn(0f, 1f)
+            if (progressValue != null) {
+                Spacer(Modifier.height(5.dp))
                 // 线性进度条：3DGS 生成各阶段（裁剪 / 深度 / 高斯 / 加载）对应的完成比例。
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(6.dp)
                         .clip(RoundedCornerShape(3.dp))
-                        .background(Color(0x33FFFFFF)),
+                        .background(Color(0xFF3A3548)),
                 ) {
                     Box(
                         modifier = Modifier
-                            .fillMaxWidth(p.coerceAtLeast(0.02f))
+                            .fillMaxWidth(progressValue.coerceAtLeast(0.02f))
                             .height(6.dp)
                             .clip(RoundedCornerShape(3.dp))
-                            .background(Color(0xFFFF4081)),
+                            .background(accent),
                     )
                 }
-                Spacer(Modifier.height(4.dp))
-                Text(
-                    text = "${(p * 100).toInt()}%",
-                    color = secondary,
-                    fontSize = 13.sp,
-                    maxLines = 1,
-                )
             }
         }
     }

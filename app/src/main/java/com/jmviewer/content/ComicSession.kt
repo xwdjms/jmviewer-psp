@@ -1043,6 +1043,7 @@ internal class ComicSession(context: Context) {
             val panelMesh = MeshResource.createVideoPanel(meshW.coerceAtLeast(.01f), meshH.coerceAtLeast(.01f), CORNER_RADIUS)
             mesh = panelMesh
             panel.components.set(VideoComponent(panelMesh, material))
+            // 负偏置把点云/立体层放到 2D SpatialUI 之后，分镜高亮、进度和控件不再被漫画遮住。
             panel.components.set(SortAsUIElementComponent(distanceBias = -0.002f))
             surfaceAspect = aspect
             options = options.copy(scale = panelScale(aspect))

@@ -11,6 +11,7 @@ import androidx.compose.runtime.setValue
 import com.jmviewer.JMApp
 import com.jmviewer.content.SplatBounds
 import com.jmviewer.content.SplatPayload
+import com.jmviewer.content.measureSplatBounds
 import java.io.File
 import java.io.RandomAccessFile
 import java.nio.ByteBuffer
@@ -328,11 +329,11 @@ internal class PanelSession(context: Context) {
     }
 
     /**
-     * 采样 PLY 顶点的 XYZ，投到近景平面取 5%~95% 分位，得到点云真实可见范围。
-     * 独立窗口用它让任何分镜的 3DGS 都能居中适配，而不是沿用整页漫画的格子尺寸。
+     * 采样 PLY 顶点的 XYZ，得到三维包围盒中心/半径和近景投影尺寸。
+     * 独立窗口用它把点云整体放到窗口前方并围绕中心旋转，而不是只适配一张平面矩形。
      */
     private fun computeSharpBounds(plyFile: File): SplatBounds {
-        val fallback = SplatBounds(1f, 0f, 0f, 2f, 2f, 0, 0L)
+        val fallback = SplatBounds(1f, 0f, 0f, 2f, 2f, 0, 0L, zFar = 2f, radius = 1.5f)
         return try {
             RandomAccessFile(plyFile, "r").use { raf ->
                 val headerMax = minOf(32768L, raf.length()).toInt()
@@ -386,26 +387,13 @@ internal class PanelSession(context: Context) {
                     val x = bb.float
                     val y = bb.float
                     val z = bb.float
-                    if (x.isFinite() && y.isFinite() && z.isFinite()) {
+                    if (x.isFinite() && y.isFinite() && z.isFinite() && z > 1e-4f) {
                         xs[m] = x; ys[m] = y; zs[m] = z; m++
                     }
                     idx += step
                 }
                 if (m == 0) return fallback
-                val zSorted = zs.copyOf(m).also { java.util.Arrays.sort(it) }
-                val lo = (m * 5 / 100).coerceIn(0, m - 1)
-                val hi = (m * 95 / 100).coerceIn(0, m - 1)
-                val zNear = zSorted[lo].coerceAtLeast(0.05f)
-                for (k in 0 until m) {
-                    val s = zNear / zs[k].coerceAtLeast(0.05f)
-                    xs[k] *= s
-                    ys[k] *= s
-                }
-                java.util.Arrays.sort(xs)
-                java.util.Arrays.sort(ys)
-                val frontW = ((xs[hi] - xs[lo]) * 1.06f).coerceAtLeast(0.18f)
-                val frontH = ((ys[hi] - ys[lo]) * 1.06f).coerceAtLeast(0.18f)
-                SplatBounds(zNear, 0f, 0f, frontW, frontH, vertexCount, plyFile.length())
+                measureSplatBounds(xs, ys, zs, m, vertexCount, plyFile.length())
             }
         } catch (e: Throwable) {
             Log.w(TAG, "computeSharpBounds failed", e)

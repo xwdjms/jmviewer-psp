@@ -68,7 +68,6 @@ import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import kotlin.math.abs
-import kotlin.math.min
 
 const val EXTRA_SPLAT_PATH = "splatPlyPath"
 const val EXTRA_SPLAT_PANEL_INDEX = "splatPanelIndex"
@@ -78,17 +77,11 @@ const val EXTRA_SPLAT_CENTER_Y = "splatCenterY"
 const val EXTRA_SPLAT_WIDTH = "splatFrontWidth"
 const val EXTRA_SPLAT_HEIGHT = "splatFrontHeight"
 const val EXTRA_SPLAT_VERTICES = "splatVertexCount"
-
-/** PLY 的可见范围。zNear 用近景分位，frontW/H 为投到该平面后的 5%~95% 分位。 */
-internal data class SplatBounds(
-    val zNear: Float,
-    val frontCx: Float,
-    val frontCy: Float,
-    val frontW: Float,
-    val frontH: Float,
-    val vertexCount: Int,
-    val sizeBytes: Long,
-)
+const val EXTRA_SPLAT_Z_FAR = "splatZFar"
+const val EXTRA_SPLAT_RADIUS = "splatRadius"
+const val EXTRA_SPLAT_HALF_X = "splatHalfX"
+const val EXTRA_SPLAT_HALF_Y = "splatHalfY"
+const val EXTRA_SPLAT_HALF_Z = "splatHalfZ"
 
 /** 分镜生成线程移交给独立查看器的唯一产物；窗口加载完 PLY 后负责删除缓存文件。 */
 internal data class SplatPayload(
@@ -109,14 +102,28 @@ internal fun WindowContainerScope.SplatWindow() {
         val args = bundle ?: android.os.Bundle.EMPTY
         val path = args.getString(EXTRA_SPLAT_PATH).orEmpty()
         val index = args.getInt(EXTRA_SPLAT_PANEL_INDEX, -1)
+        val zNear = args.getFloat(EXTRA_SPLAT_Z_NEAR, 1f)
+        val frontW = args.getFloat(EXTRA_SPLAT_WIDTH, 1f)
+        val frontH = args.getFloat(EXTRA_SPLAT_HEIGHT, 1f)
         val bounds = SplatBounds(
-            zNear = args.getFloat(EXTRA_SPLAT_Z_NEAR, 1f),
+            zNear = zNear,
             frontCx = args.getFloat(EXTRA_SPLAT_CENTER_X, 0f),
             frontCy = args.getFloat(EXTRA_SPLAT_CENTER_Y, 0f),
-            frontW = args.getFloat(EXTRA_SPLAT_WIDTH, 1f),
-            frontH = args.getFloat(EXTRA_SPLAT_HEIGHT, 1f),
+            frontW = frontW,
+            frontH = frontH,
             vertexCount = args.getInt(EXTRA_SPLAT_VERTICES, 0),
             sizeBytes = 0L,
+            zFar = args.getFloat(EXTRA_SPLAT_Z_FAR, zNear),
+            radius = args.getFloat(
+                EXTRA_SPLAT_RADIUS,
+                maxOf(maxOf(frontW, frontH), zNear) * 0.5f,
+            ).coerceAtLeast(0.08f),
+            halfX = args.getFloat(EXTRA_SPLAT_HALF_X, frontW * 0.5f),
+            halfY = args.getFloat(EXTRA_SPLAT_HALF_Y, frontH * 0.5f),
+            halfZ = args.getFloat(
+                EXTRA_SPLAT_HALF_Z,
+                (args.getFloat(EXTRA_SPLAT_Z_FAR, zNear) - zNear).coerceAtLeast(0.01f) * 0.5f,
+            ),
         )
         WindowName("3DGS 分镜", if (index >= 0) "独立点云视图 · 分镜 ${index + 1}" else "独立点云视图")
         SplatWindowBody(path, index, bounds)
@@ -252,7 +259,7 @@ private fun SplatWindowBody(path: String, panelIndex: Int, bounds: SplatBounds) 
                                             val dy = if (d.y.isFinite()) -converter.run { dpToLength(d.y.toDp(), LengthUnit.Meters) }.coerceIn(-0.4f, 0.4f) else 0f
                                             val dz = if (d.z.isFinite()) converter.run { dpToLength(d.z.toDp(), LengthUnit.Meters) }.coerceIn(-0.4f, 0.4f) else 0f
                                             if (latchedMode == 2) {
-                                                session.rotate(dx + dz, -dy, 2f / 1.5f)
+                                                session.rotate(dx + dz, -dy, SPLAT_ROTATE_RADIANS_PER_METER)
                                             } else if (abs(dx) > 0.0005f || abs(dy) > 0.0005f || abs(dz) > 0.0005f) {
                                                 session.translateBy(dx, dy, dz)
                                             }
@@ -307,7 +314,9 @@ private fun SplatWindowBody(path: String, panelIndex: Int, bounds: SplatBounds) 
                                             val pan = pos - prev
                                             val dx = converter.run { dpToLength(pan.x.toDp(), LengthUnit.Meters) }.coerceIn(-0.4f, 0.4f)
                                             val dy = -converter.run { dpToLength(pan.y.toDp(), LengthUnit.Meters) }.coerceIn(-0.4f, 0.4f)
-                                            if (abs(dx) > 0.0005f || abs(dy) > 0.0005f) session.rotate(dx, dy, 2f / 1.5f)
+                                            if (abs(dx) > 0.0005f || abs(dy) > 0.0005f) {
+                                                session.rotate(dx, dy, SPLAT_ROTATE_RADIANS_PER_METER)
+                                            }
                                         }
                                         prev = pos
                                         prevSpan = 0f
@@ -329,12 +338,14 @@ private fun SplatWindowBody(path: String, panelIndex: Int, bounds: SplatBounds) 
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
                     Action(label = "复位视角", onClick = { session.resetPose() })
+                    Action(label = "左转", onClick = { session.rotateStep(-SPLAT_ROTATE_BUTTON_DEG) })
+                    Action(label = "右转", onClick = { session.rotateStep(SPLAT_ROTATE_BUTTON_DEG) })
                     Action(label = "关闭", onClick = { navigator.closeWindowContainer() })
                     Spacer(Modifier.weight(1f))
                     Text(
-                        text = "单指/左手拖动旋转 · 双指/右手拖动移动 · 捏合开合缩放",
+                        text = "单指拖动旋转 · 双指移动/捏合缩放",
                         color = secondary,
-                        fontSize = 15.sp,
+                        fontSize = 14.sp,
                         maxLines = 1,
                     )
                 }
@@ -352,7 +363,6 @@ private class SplatViewSession(bounds: SplatBounds) {
     private var removeFromScene: ((Entity) -> Unit)? = null
     private var viewW = 1f
     private var viewH = 1f
-    private var basePos = Vector3(0f, 0f, 0.03f)
     private var baseScale = 1f
     private var userScale = 1f
     private var yawDeg = 0f
@@ -386,8 +396,7 @@ private class SplatViewSession(bounds: SplatBounds) {
     }
 
     private fun fitScale(): Float {
-        val fit = min(viewW / bounds.frontW, viewH / bounds.frontH).coerceIn(0.0005f, 400f)
-        return fit * FILL_FRACTION
+        return frameSplat(viewW, viewH, bounds).baseScale
     }
 
     fun attach(resource: GaussianSplattingResource) {
@@ -396,11 +405,13 @@ private class SplatViewSession(bounds: SplatBounds) {
         val pv = Entity()
         pv.setName("StandaloneSplatPivot")
         val pvTr = transform(pv)
-        pvTr.setPosition(basePos)
+        val initial = frameSplat(viewW, viewH, bounds)
+        pvTr.setPosition(Vector3(0f, 0f, initial.centerZ))
         pvTr.setQuaternion(EulerAngles(0f, 0f, 0f).toQuat())
-        pvTr.setScaleVector(Vector3(baseScale))
+        pvTr.setScaleVector(Vector3(initial.appliedScale))
 
-        // SHARP 是相机坐标：X180 翻正 Y/Z，再平移近景中心。没有投影网格/照片叠层。
+        // SHARP 是相机坐标：X180 翻正 Y/Z，再平移三维包围盒中心（含深度中心）。
+        // 新点云的平面、深度中心在 (centerX+, centerY+, (zNear+zFar)/2)，翻转后重心正落在枢轴上。
         val flip = Entity()
         flip.setName("StandaloneSplatFlip")
         transform(flip).apply {
@@ -417,7 +428,7 @@ private class SplatViewSession(bounds: SplatBounds) {
             enablePerformanceMode = false
         })
         transform(splat).apply {
-            setPosition(Vector3(-bounds.frontCx, -bounds.frontCy, -bounds.zNear))
+            setPosition(Vector3(-bounds.frontCx, -bounds.frontCy, -(bounds.zNear + bounds.zFar) * 0.5f))
             setQuaternion(EulerAngles(0f, 0f, 0f).toQuat())
             setScaleVector(Vector3(1f))
         }
@@ -427,16 +438,14 @@ private class SplatViewSession(bounds: SplatBounds) {
         val box = Entity()
         box.setName("StandaloneSplatHitBox")
         runCatching {
-            val size = Vector3(
-                (bounds.frontW * 1.18f).coerceAtLeast(0.08f),
-                (bounds.frontH * 1.18f).coerceAtLeast(0.08f),
-                (bounds.frontH * 0.9f).coerceAtLeast(bounds.zNear).coerceAtLeast(0.08f),
-            )
+            // 包围球始终覆盖主体；交互射线从任意旋转角度都能抓到点云。
+            val diameter = (bounds.radius.coerceAtLeast(0.04f) * 2.05f)
+            val size = Vector3(diameter, diameter, diameter)
             box.components.set(CollisionComponent(listOf(ShapeResource.createBox(size)), PhysicsMaterialResource(0.5f, 0.5f, 0f)))
             box.components.set(InteractableComponent())
         }.onFailure { Log.w(TAG, "standalone hitbox create failed", it) }
         transform(box).apply {
-            setPosition(Vector3(0f, 0f, bounds.zNear))
+            setPosition(Vector3(0f, 0f, 0f))
             setQuaternion(EulerAngles(0f, 0f, 0f).toQuat())
             setScaleVector(Vector3(1f))
         }
@@ -450,11 +459,19 @@ private class SplatViewSession(bounds: SplatBounds) {
         Log.i(TAG, "standalone splat attached view=${viewW}x${viewH} fitScale=$baseScale bounds=$bounds")
     }
 
-    fun rotate(dx: Float, dy: Float, distNorm: Float) {
+    /** dx/dy 为米；灵敏度为弧度/米，转换为角度后更新姿态。 */
+    fun rotate(dx: Float, dy: Float, radiansPerMeter: Float) {
         if (!hasSplat) return
-        val factor = distNorm.coerceIn(0.65f, 4.5f)
-        if (dx.isFinite()) yawDeg = (yawDeg - dx * factor).coerceIn(-MAX_TILT_DEG, MAX_TILT_DEG)
-        if (dy.isFinite()) pitchDeg = (pitchDeg + dy * factor).coerceIn(-MAX_TILT_DEG, MAX_TILT_DEG)
+        val factor = radiansPerMeter.coerceIn(0.1f, 12f) * RAD_TO_DEG
+        if (dx.isFinite()) yawDeg = (yawDeg - dx * factor).coerceIn(-MAX_YAW_DEG, MAX_YAW_DEG)
+        if (dy.isFinite()) pitchDeg = (pitchDeg + dy * factor).coerceIn(-MAX_PITCH_DEG, MAX_PITCH_DEG)
+        applyPose()
+    }
+
+    /** 工具栏的固定角度旋转，也方便触摸用户不依赖手势完成查看。 */
+    fun rotateStep(yawDelta: Float) {
+        if (!hasSplat || !yawDelta.isFinite()) return
+        yawDeg = (yawDeg + yawDelta).coerceIn(-MAX_YAW_DEG, MAX_YAW_DEG)
         applyPose()
     }
 
@@ -481,9 +498,12 @@ private class SplatViewSession(bounds: SplatBounds) {
     private fun applyPose() {
         val pv = pivot ?: return
         val tr = transform(pv)
+        val grounding = frameSplat(viewW, viewH, bounds, userScale, pitchDeg, yawDeg)
+        baseScale = grounding.baseScale
         tr.setQuaternion(EulerAngles(pitchDeg, yawDeg, 0f).toQuat())
-        tr.setPosition(Vector3(basePos.x + offsetX, basePos.y + offsetY, basePos.z + offsetZ))
-        tr.setScaleVector(Vector3(baseScale * userScale))
+        // 按当前朝向把主体完整放在可见深度内；到边界时缩放让位，不再把点云推到相机外丢失。
+        tr.setPosition(Vector3(offsetX, offsetY, grounding.centerZ + offsetZ))
+        tr.setScaleVector(Vector3(grounding.appliedScale))
     }
 
     fun release() {
@@ -501,12 +521,15 @@ private class SplatViewSession(bounds: SplatBounds) {
         e.components[TransformComponent::class.java] ?: TransformComponent().also { e.components.set(it) }
 
     companion object {
-        const val FILL_FRACTION = 0.84f
-        const val MAX_TILT_DEG = 55f
+        const val MAX_YAW_DEG = 180f
+        const val MAX_PITCH_DEG = 55f
         const val MIN_USER_SCALE = 0.25f
         const val MAX_USER_SCALE = 8f
         const val TRANSLATE_DAMPING = 0.72f
+        const val RAD_TO_DEG = 57.29578f
     }
 }
 
+private const val SPLAT_ROTATE_RADIANS_PER_METER = 4.5f
+private const val SPLAT_ROTATE_BUTTON_DEG = 15f
 private const val TAG = "SplatWindow"

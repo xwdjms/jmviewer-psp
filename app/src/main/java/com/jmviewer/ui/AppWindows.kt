@@ -20,9 +20,10 @@ import com.pico.spatial.ui.foundation.geometry.NormalizedPoint3D
 import com.pico.spatial.ui.foundation.geometry.Rotation3D
 import com.pico.spatial.ui.foundation.geometry.RotationAxis3D
 
-private const val DEFAULT_PANEL_TILT = 10f
+/** 两侧栏绕内侧转轴向中间收拢 30°，从主窗口看过去更朝向视线中心。 */
+private const val DEFAULT_PANEL_TILT = 30f
 
-/** 侧边面板的轻微外转角，照 BiCoBiCo。 */
+/** 侧边面板向内的倾角：绕内缘竖轴旋转，左右两块面板的正面都朝主窗口内侧偏。 */
 private fun panelRotation(side: SubwindowPlacement, angle: Float): Rotation3D {
     val left = side == SubwindowPlacement.Left
     return Rotation3D(
