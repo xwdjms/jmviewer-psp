@@ -13,8 +13,8 @@ android {
         applicationId = "com.jmviewer"
         minSdk = 35
         targetSdk = 35
-        versionCode = 1
-        versionName = "2.1.12"
+        versionCode = 2
+        versionName = "2.1.13"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         // 同时打包 arm64（真机 HTP NPU）和 x86_64（模拟器 CPU 深度推理，模拟器进程为原生 x86_64）。

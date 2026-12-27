@@ -7,6 +7,9 @@ import com.jmviewer.data.ComicItem
 import com.jmviewer.data.FavoriteFolder
 import com.jmviewer.data.HistoryEntry
 import com.jmviewer.net.JmClient
+import com.jmviewer.net.JmConstants
+import com.jmviewer.update.UpdateChecker
+import com.jmviewer.update.UpdateCheckResult
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -46,6 +49,9 @@ class LibraryViewModel : ViewModel() {
     private val app get() = JMApp.instance
     private val _state = MutableStateFlow(LibraryUiState())
     val state: StateFlow<LibraryUiState> = _state.asStateFlow()
+    /** 登录态切换后递增，防止切账号 / 退出前发出的收藏请求回来覆盖当前账号的界面。 */
+    private var authEpoch = 0
+    private var lastAuthRevision = -1L
 
     init {
         viewModelScope.launch {
@@ -56,7 +62,47 @@ class LibraryViewModel : ViewModel() {
                 )
             }
         }
-        _state.value = _state.value.copy(loggedIn = app.prefs.cookie.isNotBlank())
+        viewModelScope.launch {
+            app.auth.collect { auth ->
+                val sessionChanged = auth.revision != lastAuthRevision
+                lastAuthRevision = auth.revision
+                authEpoch++
+                val current = _state.value
+                if (!auth.hasCookie) {
+                    _state.value = current.copy(
+                        loggedIn = false,
+                        cloudFavorites = emptyList(),
+                        folders = emptyList(),
+                        cloudTotal = 0,
+                        cloudPage = 1,
+                        cloudLoading = false,
+                        cloudLoadingMore = false,
+                        cloudRefreshing = false,
+                        cloudReady = false,
+                        cloudLoadedAt = 0L,
+                        cloudError = null,
+                    )
+                } else if (sessionChanged) {
+                    // 首次进入或重新登录 / 切换账号：清掉旧账号收藏，重新拉新会话的数据。
+                    _state.value = current.copy(
+                        loggedIn = true,
+                        cloudFavorites = emptyList(),
+                        folders = emptyList(),
+                        cloudTotal = 0,
+                        cloudPage = 1,
+                        cloudLoading = false,
+                        cloudLoadingMore = false,
+                        cloudRefreshing = false,
+                        cloudReady = false,
+                        cloudLoadedAt = 0L,
+                        cloudError = null,
+                    )
+                    loadCloud()
+                } else {
+                    _state.value = current.copy(loggedIn = true)
+                }
+            }
+        }
     }
 
     // ------------------------------------------------------------- 云端收藏
@@ -64,6 +110,7 @@ class LibraryViewModel : ViewModel() {
     /** 拉取收藏夹列表 + 第一页内容；folderId 为空时沿用当前选中的夹 */
     fun loadCloud(folderId: String? = null) {
         val folder = folderId ?: _state.value.selectedFolder
+        val epoch = authEpoch
         _state.value = _state.value.copy(
             selectedFolder = folder,
             cloudLoading = true,
@@ -76,6 +123,7 @@ class LibraryViewModel : ViewModel() {
                 // 用户看到的就是「必须手动重新登录一次」。
                 app.client.ensureLogin()
                 val page = app.client.favorites(folderId = folder, page = 1)
+                if (epoch != authEpoch || !app.auth.value.hasCookie) return@launch
                 // 顺手把这一页的 aid 记进落盘缓存：用户看过收藏列表后，
                 // 再进详情页红心必须立刻是亮的，不用等收藏集合全量拉完。
                 if (page.items.isNotEmpty()) {
@@ -94,6 +142,7 @@ class LibraryViewModel : ViewModel() {
                     folders = mergeAllFolder(page.folders, _state.value.folders),
                 )
             } catch (t: Throwable) {
+                if (epoch != authEpoch) return@launch
                 _state.value = _state.value.copy(
                     cloudLoading = false,
                     cloudError = describeCloudError(t),
@@ -129,12 +178,17 @@ class LibraryViewModel : ViewModel() {
             onDone(null)
             return
         }
+        val epoch = authEpoch
         _state.value = _state.value.copy(cloudRefreshing = true, cloudError = null)
         viewModelScope.launch {
             try {
                 app.client.ensureLogin()
                 runCatching { app.client.invalidateFavoriteIds() }
                 val page = app.client.favorites(folderId = folder, page = 1)
+                if (epoch != authEpoch || !app.auth.value.hasCookie) {
+                    onDone(null)
+                    return@launch
+                }
                 if (page.items.isNotEmpty()) {
                     app.prefs.favoriteIds = app.prefs.favoriteIds + page.items.map { it.id }
                 }
@@ -154,6 +208,10 @@ class LibraryViewModel : ViewModel() {
                 )
                 onDone(null)
             } catch (t: Throwable) {
+                if (epoch != authEpoch) {
+                    onDone(null)
+                    return@launch
+                }
                 val msg = describeCloudError(t)
                 _state.value = _state.value.copy(
                     cloudRefreshing = false,
@@ -209,11 +267,13 @@ class LibraryViewModel : ViewModel() {
         if (s.cloudLoading || s.cloudLoadingMore || !s.cloudReady) return
         val maxPage = if (s.cloudTotal <= 0) 1 else (s.cloudTotal + 19) / 20
         if (s.cloudPage >= maxPage) return
+        val epoch = authEpoch
         _state.value = s.copy(cloudLoadingMore = true)
         viewModelScope.launch {
             try {
                 val next = s.cloudPage + 1
                 val page = app.client.favorites(folderId = s.selectedFolder, page = next)
+                if (epoch != authEpoch) return@launch
                 if (page.items.isNotEmpty()) {
                     app.prefs.favoriteIds = app.prefs.favoriteIds + page.items.map { it.id }
                 }
@@ -228,6 +288,7 @@ class LibraryViewModel : ViewModel() {
                     cloudTotal = if (page.total > 0) page.total else _state.value.cloudTotal,
                 )
             } catch (t: Throwable) {
+                if (epoch != authEpoch) return@launch
                 _state.value = _state.value.copy(
                     cloudLoadingMore = false,
                     cloudError = t.message,
@@ -347,7 +408,13 @@ class SettingsViewModel : ViewModel() {
 
     fun setImageHost(host: String?) { app.prefs.imageHost = host?.trim()?.takeIf { it.isNotBlank() }; touch() }
     fun setWebHost(host: String?) { app.prefs.webHost = host?.trim()?.takeIf { it.isNotBlank() }; touch() }
-    fun setCookie(c: String) { app.prefs.cookie = c.trim(); touch() }
+    fun setCookie(c: String) {
+        app.client.clearCookies()
+        app.client.clearFavoriteCache()
+        app.prefs.cookie = c.trim()
+        app.syncAuthState(force = true)
+        touch()
+    }
     fun setAppVersion(v: String) { app.prefs.appVersion = v.trim(); touch() }
 
     fun setRtl(v: Boolean) { app.prefs.rightToLeft = v; touch() }
@@ -373,6 +440,7 @@ class SettingsViewModel : ViewModel() {
                     app.prefs.username = r.username
                     // 存密码是为了 cookie 过期时能静默重登，不再要求用户手动重新登录
                     app.prefs.password = password
+                    app.syncAuthState(force = true)
                     touch()
                     onResult("登录成功：${r.username}", true)
                     // 登录后立刻把云端收藏集合拉热，进详情页红心才是亮的
@@ -390,7 +458,19 @@ class SettingsViewModel : ViewModel() {
         app.prefs.cookie = ""
         app.prefs.username = ""
         app.prefs.password = ""
+        app.syncAuthState(force = true)
         touch()
+    }
+
+    fun currentVersionName(): String = runCatching {
+        app.packageManager.getPackageInfo(app.packageName, 0).versionName.orEmpty()
+    }.getOrNull()?.takeIf { it.isNotBlank() } ?: JmConstants.DEFAULT_APP_VERSION
+
+    /** 请求 GitHub Releases 最新版本并与当前安装版本比较。 */
+    fun checkForUpdate(onResult: (UpdateCheckResult) -> Unit) {
+        viewModelScope.launch {
+            onResult(UpdateChecker.checkUpdate(currentVersionName()))
+        }
     }
 
     fun testConnection(onResult: (String) -> Unit) {

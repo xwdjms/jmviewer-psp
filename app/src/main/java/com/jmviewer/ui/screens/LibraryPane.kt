@@ -16,6 +16,7 @@ import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -158,6 +159,7 @@ private fun CloudList(
     settings: SettingsViewModel,
     onOpen: (String, String?) -> Unit,
 ) {
+    LaunchedEffect(Unit) { vm.onResume() }
     val error = state.cloudError
     if (!state.loggedIn) {
         Notice("请先在「设置」里登录 JM 账号") { }

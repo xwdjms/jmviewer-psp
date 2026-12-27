@@ -103,6 +103,10 @@ class JmClient(
         fun dump(host: String): String =
             store[host]?.joinToString("; ") { "${it.name}=${it.value}" }.orEmpty()
 
+        fun clearHost(host: String) {
+            store.remove(host)
+        }
+
         fun clear() = store.clear()
     }
 
@@ -146,7 +150,7 @@ class JmClient(
 
     // ------------------------------------------------------------------ 请求
 
-    private val reloginMutex = Mutex()
+    private val authMutex = Mutex()
 
     /**
      * 用保存的用户名/密码静默重登，成功后把新 cookie 回写。
@@ -155,21 +159,14 @@ class JmClient(
      * 服务端下发的 cookie 有时效，进程重启后内存 cookieJar 也是空的，
      * 只靠一次登录落盘的那串 cookie 迟早过期，过期后所有需要登录态的接口都会 401。
      */
-    suspend fun silentRelogin(): Boolean = reloginMutex.withLock {
+    suspend fun silentRelogin(): Boolean {
         val u = settings.username().trim()
         val p = settings.password()
-        if (u.isBlank() || p.isBlank()) return@withLock false
-        val (ok, payload) = postForm(
-            "/login",
-            mapOf("username" to u, "password" to p),
-            retries = 1,
-        )
-        if (ok) {
-            settings.onLoginCookie(payload, u)
-            true
-        } else {
-            false
-        }
+        if (u.isBlank() || p.isBlank()) return false
+        val result = authenticate(u, p, retries = 1)
+        if (!result.ok) return false
+        settings.onLoginCookie(result.cookie, u)
+        return true
     }
 
     /**
@@ -332,6 +329,38 @@ class JmClient(
         return JmParser.parseRoot(text) ?: JsonObject(emptyMap())
     }
 
+    private data class LoginHttpResult(
+        val ok: Boolean,
+        val cookie: String = "",
+        val host: String = "",
+        val message: String = "",
+    )
+
+    /**
+     * 登录专用 POST。
+     *
+     * 不复用旧 Cookie 头、先清空内存 CookieJar，避免过期会话或上一个账号的
+     * Cookie 干扰登录；只有服务端明确返回了新的 Set-Cookie 才算成功。
+     */
+    private suspend fun authenticate(
+        username: String,
+        password: String,
+        retries: Int = 2,
+    ): LoginHttpResult = authMutex.withLock {
+        cookieJar.clear()
+        val result = postForm(
+            "/login",
+            mapOf("username" to username, "password" to password),
+            retries = retries,
+        )
+        if (!result.ok) {
+            // 失败响应也会带匿名 Set-Cookie；清掉，避免覆盖 prefs 里仍可能有效的旧 Cookie。
+            cookieJar.clear()
+            return@withLock result
+        }
+        result
+    }
+
     /**
      * POST 表单请求。登录接口只接受 POST，且失败时返回 HTTP 401 + errorMsg。
      * 成功后把 Set-Cookie 收进 cookieJar，并把整串 cookie 回传给调用方持久化。
@@ -341,11 +370,12 @@ class JmClient(
         form: Map<String, String>,
         secret: String = JmConstants.TOKEN_SECRET,
         retries: Int = 2,
-    ): Pair<Boolean, String> = withContext(Dispatchers.IO) {
+    ): LoginHttpResult = withContext(Dispatchers.IO) {
         var lastError: Throwable? = null
         var lastMessage = ""
         repeat(retries) {
             for (host in hostCandidates()) {
+                cookieJar.clearHost(host)
                 val ts = (System.currentTimeMillis() / 1000).toString()
                 val token = JmCrypto.token(ts, secret)
                 val body = form.entries.joinToString("&") { (k, v) -> "${enc(k)}=${enc(v)}" }
@@ -359,8 +389,6 @@ class JmClient(
                     .header("X-Requested-With", JmConstants.X_REQUESTED_WITH)
                     .header("Referer", "https://$host/")
                     .post(body.toRequestBody("application/x-www-form-urlencoded".toMediaType()))
-                val cookie = settings.cookie()
-                if (cookie.isNotBlank()) builder.header("Cookie", cookie)
 
                 try {
                     http.newCall(builder.build()).execute().use { resp ->
@@ -372,38 +400,81 @@ class JmClient(
                             ?: (root?.get("msg") as? JsonPrimitive)?.contentOrNull
                             ?: ""
                         if (code == 200) {
+                            val freshCookie = cookieJar.dump(host)
+                            if (freshCookie.isBlank()) {
+                                lastMessage = "服务端未返回登录 Cookie"
+                                lastError = JmApiException(lastMessage)
+                                return@use
+                            }
+                            if (!verifyFreshSession(host, freshCookie)) {
+                                lastMessage = "登录响应已返回，但会话校验失败，请切换线路后重试"
+                                lastError = JmApiException(lastMessage)
+                                return@use
+                            }
                             hostMutex.withLock { currentHost = host }
                             settings.onApiHostFallback(host)
-                            // 优先用响应里的 cookie，其次用 jar 里收下来的
-                            val fromJar = cookieJar.dump(host)
-                            val merged = if (fromJar.isNotBlank()) fromJar else cookie
-                            return@withContext true to merged
+                            return@withContext LoginHttpResult(
+                                ok = true,
+                                cookie = freshCookie,
+                                host = host,
+                            )
                         }
                         lastMessage = msg.ifBlank { serverMessage(code) }
                         lastError = JmApiException(lastMessage, code)
                         // 401 且带明确错误信息说明是账号密码问题，不必换线路重试
-                        if (code == 401 && msg.isNotBlank()) return@withContext false to msg
+                        if (code == 401 && msg.isNotBlank()) {
+                            return@withContext LoginHttpResult(ok = false, message = msg)
+                        }
                     }
                 } catch (t: Throwable) {
                     lastError = t
                 }
             }
         }
-        false to (lastMessage.ifBlank { lastError?.message ?: "登录失败" })
+        LoginHttpResult(
+            ok = false,
+            message = lastMessage.ifBlank { lastError?.message ?: "登录失败" },
+        )
+    }
+
+    /**
+     * 用登录刚收到的 Cookie 探测一次需要登录态的收藏接口。
+     * 防止服务端返回 200 但实际未建立会话，导致界面显示“登录成功”而收藏仍失败。
+     */
+    private suspend fun verifyFreshSession(host: String, cookie: String): Boolean = withContext(Dispatchers.IO) {
+        try {
+            val ts = (System.currentTimeMillis() / 1000).toString()
+            val builder = Request.Builder()
+                .url("https://$host/favorite?page=1&folder_id=0")
+                .header("User-Agent", JmConstants.USER_AGENT)
+                .header("token", JmCrypto.token(ts, JmConstants.TOKEN_SECRET))
+                .header("tokenparam", JmCrypto.tokenParam(ts, settings.appVersion()))
+                .header("Accept", "application/json, text/plain, */*")
+                .header("X-Requested-With", JmConstants.X_REQUESTED_WITH)
+                .header("Referer", "https://$host/")
+                .header("Cookie", cookie)
+                .get()
+            http.newCall(builder.build()).execute().use { resp ->
+                if (!resp.isSuccessful) return@use false
+                val root = JmParser.parseRoot(resp.body?.string().orEmpty()) ?: return@use false
+                val code = (root["code"] as? JsonPrimitive)?.contentOrNull?.toIntOrNull()
+                code == 200
+            }
+        } catch (_: Throwable) {
+            false
+        }
     }
 
     // ------------------------------------------------------------------ 账号
 
     /** 账号密码登录，成功返回 cookie 串 */
     suspend fun login(username: String, password: String): LoginOutcome {
-        val (ok, payload) = postForm(
-            "/login",
-            mapOf("username" to username.trim(), "password" to password),
-        )
-        return if (ok) {
-            LoginOutcome.Success(payload, username.trim())
+        val trimmed = username.trim()
+        val result = authenticate(trimmed, password, retries = 2)
+        return if (result.ok) {
+            LoginOutcome.Success(result.cookie, trimmed)
         } else {
-            LoginOutcome.Failure(payload)
+            LoginOutcome.Failure(result.message)
         }
     }
 
@@ -715,6 +786,7 @@ class JmClient(
         favIds = null
         favIdsAt = 0L
         favAttemptAt = 0L
+        localFav.clear()
         settings.onFavoriteIds(emptySet())
         settings.favoriteIdsSynced = false
         settings.favoriteIdsSyncedAt = 0L

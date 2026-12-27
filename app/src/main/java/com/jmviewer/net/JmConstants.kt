@@ -16,7 +16,7 @@ object JmConstants {
     const val DATA_SECRET = "185Hcomic3PAPP7R"
 
     /** 默认客户端版本号，服务端 /setting 返回更高版本时会自动跟随 */
-    const val DEFAULT_APP_VERSION = "2.1.12"
+    const val DEFAULT_APP_VERSION = "2.1.13"
 
     /**
      * 移动端 API 线路（可被设置页覆盖）。

@@ -131,7 +131,7 @@ private fun ReaderBody(vm: ReaderViewModel, state: ReaderState) {
 
     WindowName("阅读", if (state.albumName.isNotBlank()) "${state.albumName} · ${state.chapterName}" else "")
 
-    var strength by remember { mutableFloatStateOf(.5f) }
+    var strength by remember { mutableFloatStateOf(StereoOptions.DEFAULT_STRENGTH) }
     var doublePage by remember { mutableStateOf(false) }
     var scroll by remember { mutableStateOf(false) }
     var live3d by remember { mutableStateOf(false) }

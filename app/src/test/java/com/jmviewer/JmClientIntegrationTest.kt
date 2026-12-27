@@ -109,4 +109,11 @@ class JmClientIntegrationTest {
         println("cover $id bytes=${bytes.size}")
         assertTrue(bytes.size > 1000)
     }
+
+    @Test
+    fun login_with_invalid_credentials_is_rejected() = runBlocking {
+        val outcome = client.login("__jmviewer_invalid_user__", "invalid-password")
+        assertTrue("错误账号不应返回登录成功", outcome is JmClient.LoginOutcome.Failure)
+        println("login failure=${(outcome as JmClient.LoginOutcome.Failure).message.take(80)}")
+    }
 }

@@ -20,8 +20,8 @@ internal fun projectionScale(widthMeters: Float, rect: VideoRect): Float {
 }
 
 internal data class StereoOptions(
-    /** 默认景深 50：兼顾立体层次和漫画文字清晰度。 */
-    val strength: Float = .5f,
+    /** 默认景深 40：兼顾立体层次和漫画文字清晰度。 */
+    val strength: Float = DEFAULT_STRENGTH,
     val reverse: Boolean = false,
     /** 亮度调节入口已移除；固定 1f 保持既有着色器兼容。 */
     val brightness: Float = 1f,
@@ -32,4 +32,8 @@ internal data class StereoOptions(
     val vStart: Float = 0f,
     /** 1 = 上下边缘也做视差衰减（整页模式）；0 = 只衰减左右边缘（滚动模式，否则上下会出现一圈视差渐隐带）。 */
     val verticalFade: Float = 1f,
-)
+) {
+    companion object {
+        const val DEFAULT_STRENGTH = .4f
+    }
+}

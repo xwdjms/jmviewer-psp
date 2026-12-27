@@ -23,11 +23,14 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.jmviewer.net.JmClient
 import com.jmviewer.net.JmConstants
+import com.jmviewer.update.UpdateCheckResult
 import com.jmviewer.ui.Action
 import com.jmviewer.ui.primary
 import com.jmviewer.ui.secondary
@@ -53,6 +56,10 @@ internal fun SettingsPane(settings: SettingsViewModel) {
     var version by remember(tick) { mutableStateOf(prefs.appVersion) }
     var status by remember { mutableStateOf("") }
     var probes by remember { mutableStateOf<List<JmClient.HostProbe>>(emptyList()) }
+    var updateBusy by remember { mutableStateOf(false) }
+    var updateResult by remember { mutableStateOf<UpdateCheckResult?>(null) }
+    val currentVersion = remember { settings.currentVersionName() }
+    val uriHandler = LocalUriHandler.current
 
     Column(
         modifier = Modifier
@@ -69,7 +76,11 @@ internal fun SettingsPane(settings: SettingsViewModel) {
             Text("设置", color = primary, fontSize = 22.sp, fontWeight = FontWeight.Bold)
             Box(Modifier.weight(1f))
             Text(
-                if (prefs.username.isNotBlank()) "已登录：${prefs.username}" else "未登录",
+                if (prefs.username.isNotBlank() || prefs.cookie.isNotBlank()) {
+                    "已登录：${prefs.username.ifBlank { "Cookie 会话" }}"
+                } else {
+                    "未登录"
+                },
                 color = secondary,
                 fontSize = 14.sp,
             )
@@ -102,6 +113,95 @@ internal fun SettingsPane(settings: SettingsViewModel) {
             }
         }
 
+        Group("更新") {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Text(
+                    "当前版本：$currentVersion",
+                    color = primary,
+                    fontSize = 16.sp,
+                    modifier = Modifier.weight(1f),
+                )
+                val available = updateResult as? UpdateCheckResult.Available
+                val release = available?.release
+                val actionUrl = release?.let { it.apkUrl?.takeIf(String::isNotBlank) ?: it.htmlUrl }
+                if (actionUrl != null && release != null) {
+                    Action(label = if (release.apkUrl.isNullOrBlank()) "打开发布页" else "下载新版", onClick = {
+                        runCatching { uriHandler.openUri(actionUrl) }.onFailure {
+                            updateResult = UpdateCheckResult.Failure("无法打开浏览器，请手动访问 ${release.htmlUrl}")
+                        }
+                    })
+                }
+                Action(
+                    label = if (updateBusy) "检测中…" else "检测更新",
+                    enabled = !updateBusy,
+                    onClick = {
+                        updateBusy = true
+                        updateResult = null
+                        settings.checkForUpdate { result ->
+                            updateResult = result
+                            updateBusy = false
+                        }
+                    },
+                )
+            }
+            when (val result = updateResult) {
+                is UpdateCheckResult.UpToDate -> Text(
+                    "已是最新版本（${result.latestVersion}）",
+                    color = secondary,
+                    fontSize = 14.sp,
+                )
+
+                is UpdateCheckResult.Failure -> Text(
+                    "检测失败：${result.message}",
+                    color = secondary,
+                    fontSize = 14.sp,
+                )
+
+                is UpdateCheckResult.Available -> Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(
+                        "发现新版本 v${result.release.version}（当前 ${result.currentVersion}）",
+                        color = primary,
+                        fontSize = 16.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    val apk = result.release
+                    if (!apk.apkName.isNullOrBlank()) {
+                        val size = if (apk.apkSize > 0) " · %.1f MB".format(apk.apkSize / 1024f / 1024f) else ""
+                        Text(
+                            "安装包：${apk.apkName}$size",
+                            color = secondary,
+                            fontSize = 13.sp,
+                        )
+                    }
+                    if (!apk.apkSha256.isNullOrBlank()) {
+                        Text(
+                            "SHA-256：${apk.apkSha256}",
+                            color = secondary,
+                            fontSize = 12.sp,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    val notes = apk.body.trim()
+                    if (notes.isNotEmpty()) {
+                        Text(
+                            notes.take(600),
+                            color = secondary,
+                            fontSize = 13.sp,
+                            maxLines = 8,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+
+                null -> {}
+            }
+        }
+
         Group("线路（留空 = 自动）") {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 TextField(apiHost, { apiHost = it }, Modifier.weight(1f), placeholder = { Text("API 域名") })
@@ -109,7 +209,7 @@ internal fun SettingsPane(settings: SettingsViewModel) {
                 TextField(webHost, { webHost = it }, Modifier.weight(1f), placeholder = { Text("网页域名") })
             }
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                TextField(version, { version = it }, Modifier.weight(1f), placeholder = { Text("App 版本，如 2.1.12") })
+                TextField(version, { version = it }, Modifier.weight(1f), placeholder = { Text("App 版本，如 2.1.13") })
                 Action(label = "保存", onClick = {
                     settings.setApiHost(apiHost.ifBlank { null })
                     settings.setImageHost(imageHost.ifBlank { null })
